@@ -137,6 +137,7 @@ It copies the fixture, adds the cases of `Fixtures/GuardCases` (mutants that cra
 ```bash
 scripts/verify-time-limit.sh     # about 8 minutes; macOS only: --time-limit, --resume after it, --max-mutants
 scripts/verify-action.sh         # about 5 minutes; macOS only: the steps of the GitHub Action, outside GitHub
+scripts/verify-action-compare.sh # 2 to 4 minutes; macOS only: the action's test-only-pull-requests: compare
 scripts/make-release.sh          # about 10 minutes: builds the universal archive and checks it; uploads nothing
 ```
 
@@ -188,13 +189,14 @@ It fetches public packages at fixed commits into `.build/campaign` (nothing of t
 | Shared processes, starting test hosts, workers | The full fixture check in the default mode and with `--shared-process`, `scripts/verify-fixture-units.sh` both ways, `scripts/verify-muter-fixtures.sh` both ways (`MUTER_RUN_ARGS=--shared-process`), and `scripts/compare-reports.py` on each pair |
 | The order of runs, the runs without mutants, timeouts (anything whose cost grows with the length of the tests) | Also `scripts/measure-load.sh` before and after, with and without `--shared-process`, and `scripts/compare-reports.py` on each pair |
 | `--reuse` | `scripts/verify-reuse.sh <SIMULATOR-UDID>` |
+| `--remove-crash-reports`, `Sources/MutatorRunner/CrashReportCleanup.swift` | `scripts/verify-crash-cleanup.sh <checkout of xcmutate-action-test>` (the workflow `verify-crash-cleanup.yml` runs it on GitHub), and the full fixture check with `--shared-process --remove-crash-reports` |
 | `--runner swiftpm`, `Sources/MutatorRunner/SwiftPMResults.swift` | `scripts/verify-swiftpm-runner.sh` |
 | Interrupting, `--time-limit`, `--resume`, `--max-mutants` | `scripts/verify-time-limit.sh` |
 | `--select-tests impact`, `--write-impact-map` | `scripts/verify-impact.sh` |
 | `test-scope`, `compare` | `scripts/verify-test-scope.sh` |
 | `init`, run options in the config file | `scripts/verify-init.sh`, and `init` on the fixture app with a simulator of your own |
 | `--confirm-kills restore` | The full fixture check with `--confirm-kills restore` on a simulator of your own |
-| `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`; say in the pull request that the change was not run on GitHub, or where it was |
+| `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`, and for `action/run.sh` and `action/compare-tests.py` also `scripts/verify-action-compare.sh` (CI runs it as well); say in the pull request that the change was not run on GitHub, or where it was |
 | `scripts/make-release.sh`, `packaging/`, `.github/workflows/release.yml`, `Package.swift` | `scripts/make-release.sh` |
 | `Fixtures/SampleApp` | `swift test` and the full fixture check |
 

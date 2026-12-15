@@ -780,7 +780,7 @@ struct SpeedOptions: ParsableArguments {
     @Flag(name: .customLong("no-direct-launch"), help: "With --shared-process: let xcodebuild start every test process. By default the tool starts the test host itself where that is safe (faster), and falls back to xcodebuild with a warning when the tests do not pass in a host it started.")
     var noDirectLaunch = false
 
-    @Flag(help: "Experimental, without --shared-process: run each mutant that runs all selected tests in a new test process that the tool starts itself, with the mutant on from the start, and stop the run at its first failing test. Before the first such run, the tests must pass without mutants in a process started by the tool, as many as in the baseline. A run that does not end with every test passed or a failing test, with the mutant recorded as active, is made again under xcodebuild. For one worker and one app-hosted unit-test target on an iOS simulator; otherwise a warning says why it was not used.")
+    @Flag(help: "Experimental, without --shared-process: run each mutant that runs all selected tests in a new test process that the tool starts itself, with the mutant on from the start, and stop the run at its first failing test. Before the first such run, the tests must pass without mutants in a process started by the tool, as many as in the baseline. A run that does not end with every test passed or a failing test, with the mutant recorded as active, is made again under xcodebuild. For one simulator destination (optionally with --workers) and one app-hosted unit-test target on an iOS simulator; otherwise a warning says why it was not used.")
     var launchDirectly = false
 }
 
@@ -856,6 +856,9 @@ struct LimitOptions: ParsableArguments {
 
 /// `run`: the options under the heading "Work directory and other" of its help.
 struct OtherOptions: ParsableArguments {
+    @Flag(help: "At the end of the run, move the crash reports that its own test hosts wrote from ~/Library/Logs/DiagnosticReports to the run's logs (deleted with them two runs later). Only hosts that the tool started on a simulator (--shared-process, --launch-directly) can be matched; every other report stays.")
+    var removeCrashReports = false
+
     @Option(help: "Work directory: the copy of the sources, the build, logs and reports (default: ~/Library/Caches/\(ToolNaming.cacheDirectoryName)/<hash>.noindex, one per repository, shared by its worktrees). `\(ToolInfo.name) clean` removes it.")
     var workDir: String?
 
@@ -919,6 +922,8 @@ struct Run: ParsableCommand {
             --destination 'id=<UDID>' --only-testing AppTests --shared-process
 
         Every option is described in \(Documentation.url)/usage.md
+
+        Which options to use for which task: \(Documentation.url)/recipes.md
         """)
 
     @OptionGroup(title: "What to mutate") var target: TargetOptions
@@ -1357,6 +1362,7 @@ struct Run: ParsableCommand {
         config.directLaunch = !noDirectLaunch
         config.narrowGate = !speed.noNarrowGate
         config.stopAtFirstFailure = !speed.noStopAtFirstFailure
+        config.removeCrashReports = other.removeCrashReports
         config.launchDirectly = speed.launchDirectly
         config.reuse = reuse
         config.confirmKills = confirmKills

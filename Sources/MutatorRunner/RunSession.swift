@@ -85,6 +85,9 @@ public struct RunConfiguration: Sendable {
     /// first failing test. Only for one worker and one app-hosted unit-test target on an iOS simulator; a run that
     /// gives no clear answer there is made again under `xcodebuild`.
     public var launchDirectly = false
+    /// `--remove-crash-reports`: after the final baseline, move the crash reports that test hosts started by the tool
+    /// on a simulator wrote from `~/Library/Logs/DiagnosticReports` into the run's logs (`CrashReportCleanup`).
+    public var removeCrashReports = false
     /// `--reuse`: take over the Killed of an earlier run for mutants whose result cannot have changed (`Reuse`).
     public var reuse = false
     /// Destinations after the first (`--destination` given more than once). Workers beyond these are simulators
@@ -874,6 +877,7 @@ public final class RunSession {
             progress("--shared-process auto: \(choice.reason)")
         }
         // The tool's driver: for shared processes, or for `--launch-directly` (one process per mutant, started by the tool)
+        let cleanup = config.removeCrashReports ? CrashReportCleanup() : nil
         func prepareSetup(targets: [SharedProcess.Target]) throws -> SharedProcess.Setup {
             let units = try targets.map { target in
                 SharedProcess.Unit(target: target, driver: try SharedProcess.buildDriver(for: target, in: sessionsDirectory,
@@ -891,7 +895,7 @@ public final class RunSession {
                                                            derivedData: derivedData.path,
                                                            simulatorRuntimeRoots: xcode.simulatorUDID == nil ? [:] : SharedProcess.Placeholders.simulatorRuntimeRoots()),
                                        directLaunch: config.directLaunch && !developer.isEmpty, names: names,
-                                       confirmation: config.confirmKills)
+                                       confirmation: config.confirmKills, cleanup: cleanup)
         }
         var launchDirectly: RunDurations.LaunchDirectlyStatistics?
         if sharedChosen {
@@ -926,6 +930,9 @@ public final class RunSession {
                 if let reason = Self.launchDirectlyUnsupported(targets: targets, simulatorUDID: xcode.simulatorUDID, workers: config.workers,
                                                                destinations: 1 + config.additionalDestinations.count, runner: config.xcode.runner) {
                     throw SharedProcess.Unavailable(reason)
+                }
+                guard !sharedDestination, workers.allSatisfy({ $0.xcode.simulatorUDID != nil }) else {
+                    throw SharedProcess.Unavailable("each worker needs a separate simulator named by id")
                 }
                 let setup = try prepareSetup(targets: targets)
                 guard setup.directLaunch else { throw SharedProcess.Unavailable("the developer directory (xcode-select -p) is not known") }
@@ -1097,6 +1104,12 @@ public final class RunSession {
             }
         }
 
+        if let cleanup {
+            let summary = cleanup.finish(logs: logsDirectory)
+            durations.crashReportCleanup = summary
+            progress(summary)
+        }
+
         // Where the time went: the parts that are as long as runs of the tests, and the rest
         if let phase = durations.mutantPhaseSeconds, executor.executedCount > 0 {
             let b = executor.breakdown
@@ -1266,11 +1279,11 @@ public final class RunSession {
     }
 
     /// Why `--launch-directly` cannot be used for these targets and destinations; nil if it can. The prototype covers
-    /// one worker running one app-hosted unit-test target, in a fixed order, on an iOS simulator under `xcodebuild`.
+    /// separate worker simulators running one app-hosted unit-test target, in a fixed order, on an iOS simulator under `xcodebuild`.
     static func launchDirectlyUnsupported(targets: [SharedProcess.Target], simulatorUDID: String?, workers: Int, destinations: Int,
                                           runner: TestRunner) -> String? {
         guard runner == .xcodebuild else { return "it needs xcodebuild as the runner" }
-        guard workers <= 1, destinations <= 1 else { return "it is used with one worker only" }
+        guard destinations == 1 else { return "give one simulator and use --workers for additional simulators" }
         guard simulatorUDID != nil else { return "the destination is not an iOS simulator named by id" }
         guard targets.count == 1, let target = targets.first else {
             return "the selection runs \(targets.count) test targets or test-plan configurations; it is used with one"
