@@ -827,6 +827,48 @@ struct LimitsAndReportingTests {
         #expect(RunSession.exceededLimit(ProcessOutcome(status: 137, timedOut: true, duration: 90.7, watchLimit: "startup"), timeout: 165) == 90)
     }
 
+    /// The counts that the driver writes for the switches that were not evaluated equally often: a switch that was not
+    /// evaluated before the tests, and more often in the first run than in the second (an app's first rendering of a
+    /// screen that calls the code), is told apart from one that only the first run evaluated (a value computed once
+    /// per process) and from one evaluated before the tests. Only the mutants that went alone for uneven counts are
+    /// named in the warning.
+    @Test func switchesEvaluatedMoreOftenInTheFirstRunAreNamedInAWarning() {
+        let classes = SharedProcess.Classes.parse("launch 5\nuneven 0 1 3 4\neven 2\ncounts 0:0/3/2 1:0/3/2 3:0/4/0 4:0/1/2 5:1/2/2 bad 6:1/2\n")
+        #expect(classes.uneven == [0, 1, 3, 4] && classes.launch == [5] && classes.even == [2])
+        #expect(classes.moreInFirstRun == [0, 1])
+        var other = SharedProcess.Classes()
+        other.moreInFirstRun = [7]
+        var merged = classes
+        merged.merge(other)
+        #expect(merged.moreInFirstRun == [0, 1, 7])
+        // A file of an earlier version, without counts
+        #expect(SharedProcess.Classes.parse("launch \nuneven 0\neven \n").moreInFirstRun.isEmpty)
+
+        let mutants = (0..<6).map { ConfigJournalAndReportTests.mutant($0, line: 10 + $0) }
+        let sentBack = [0: "uneven", 1: "uneven", 3: "uneven", 4: "uneven", 5: "launch"]
+        let warning = MutantExecutor.moreInFirstRunWarning(sentBack: sentBack, classes: [0: classes], mutants: mutants)
+        #expect(warning?.kind == "moreInFirstRun")
+        #expect(warning?.message.hasPrefix("2 mutants were run alone against all selected tests") == true)
+        #expect(warning?.message.contains("(App/Cart.swift:10, App/Cart.swift:11)") == true)
+        #expect(warning?.message.contains("docs/speed.md") == true)
+        // Killed in a shared process (not sent back), or sent back for another reason: nothing to say
+        #expect(MutantExecutor.moreInFirstRunWarning(sentBack: [5: "launch", 3: "uneven"], classes: [0: classes], mutants: mutants) == nil)
+        #expect(MutantExecutor.moreInFirstRunWarning(sentBack: [0: "uneven"], classes: [:], mutants: mutants) == nil)
+        // Places are named once, up to three
+        var many = SharedProcess.Classes()
+        many.moreInFirstRun = Set(0..<6)
+        let sameLine = (0..<6).map { ConfigJournalAndReportTests.mutant($0, line: 10 + $0 / 2) }
+        let all = Dictionary(uniqueKeysWithValues: (0..<6).map { ($0, "uneven") })
+        #expect(MutantExecutor.moreInFirstRunWarning(sentBack: all, classes: [0: many], mutants: Array(sameLine.prefix(4)))?.message
+            .contains("(App/Cart.swift:10, App/Cart.swift:11).") == true)
+        #expect(MutantExecutor.moreInFirstRunWarning(sentBack: all, classes: [0: many], mutants: sameLine)?.message
+            .contains("(App/Cart.swift:10, App/Cart.swift:11, App/Cart.swift:12)") == true)
+        #expect(MutantExecutor.moreInFirstRunWarning(sentBack: all, classes: [0: many], mutants: mutants)?.message
+            .contains("App/Cart.swift:12, …)") == true)
+        let one = MutantExecutor.moreInFirstRunWarning(sentBack: [0: "uneven"], classes: [0: classes], mutants: mutants)
+        #expect(one?.message.hasPrefix("1 mutant was run alone") == true)
+    }
+
     /// A mutant that is run alone while shared processes are paused is narrowed only when every unit has shown its
     /// switch to be evaluated evenly.
     @Test func whatEarlierSharedProcessesShowedDecidesWhetherARunAloneIsNarrowed() {
@@ -849,6 +891,38 @@ struct LimitsAndReportingTests {
         #expect(!MutantExecutor.isKnownEven(3, classes: [0: first, 1: second], units: 2))
         #expect(!MutantExecutor.isKnownEven(4, classes: [0: first, 1: second], units: 2))
         #expect(!MutantExecutor.isKnownEven(5, classes: [0: first, 1: second], units: 2))
+    }
+
+    /// A mutant that one unit sent back (its switch evaluated there before the tests or unequally often) waits for
+    /// the other units; a detection there is the verdict, anything else sends it to run alone against all tests.
+    @Test func aMutantSentBackByOneUnitIsDecidedByADetectionInAnother() {
+        let back = SharedProcess.Verdict.alone("its switch was not evaluated equally often")
+        let killed = SharedProcess.Verdict.killed(failed: ["BTests/testFare()"], tests: 2, seconds: 0.1)
+        let passed = SharedProcess.Verdict.survived(tests: 2, seconds: 0.1)
+        #expect(MutantExecutor.afterSendingBack([0: killed], sentBackBy: [], units: 2) == .notSentBack)
+        // Either order of the units
+        #expect(MutantExecutor.afterSendingBack([0: back], sentBackBy: [0], units: 2) == .wait)
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: killed], sentBackBy: [0], units: 2) == .detected)
+        #expect(MutantExecutor.afterSendingBack([0: killed], sentBackBy: [], units: 2) == .notSentBack)
+        #expect(MutantExecutor.afterSendingBack([0: killed, 1: back], sentBackBy: [1], units: 2) == .detected)
+        // No detection, or units that do not reach it: run alone
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: passed], sentBackBy: [0], units: 2) == .alone)
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: .unreached], sentBackBy: [0], units: 2) == .alone)
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: back], sentBackBy: [0, 1], units: 2) == .alone)
+        #expect(MutantExecutor.afterSendingBack([0: back], sentBackBy: [0], units: 1) == .alone)
+        // Another unit that could not judge it keeps the run alone, whatever a third one says
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: .alone("the shared process ended while this mutant was on")], sentBackBy: [0], units: 3) == .alone)
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: .timedOut(seconds: 9, limit: 8), 2: killed], sentBackBy: [0], units: 3) == .alone)
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: passed, 2: killed], sentBackBy: [0], units: 3) == .detected)
+        #expect(MutantExecutor.afterSendingBack([0: back, 1: passed], sentBackBy: [0], units: 3) == .wait)
+    }
+
+    /// The detail of such a Killed names the units that did not run the mutant, and why.
+    @Test func theDetailOfAKillElsewhereNamesTheUnitsThatSentItBack() {
+        #expect(MutantExecutor.sentBackNote([("AFareTests", "uneven")])
+            == "AFareTests did not run it (its switch was evaluated there unequally often in two runs without mutants); detected by the tests of another target, so it was not run alone against all tests")
+        #expect(MutantExecutor.sentBackNote([("A", "launch"), ("B", "uneven")])
+            == "A did not run it (its switch is evaluated there before the tests start); B did not run it (its switch was evaluated there unequally often in two runs without mutants); detected by the tests of another target, so it was not run alone against all tests")
     }
 
     /// A host that the tool starts gets the language and region of its test-plan configuration.

@@ -4,6 +4,20 @@ Notable changes to xcmutate. The format follows [Keep a Changelog](https://keepa
 
 <!-- Releasing: replace "Unreleased" in the heading of the version being released with the date of the tag (YYYY-MM-DD). New work goes into a "## [Unreleased]" section above the latest version. -->
 
+## [Unreleased]
+
+### Changed
+
+- With `--shared-process` and several unit-test targets or test-plan configurations, a mutant that one unit cannot run (its switch is evaluated there before the tests or unequally often) is run by the other units first, and a confirmed detection there is its verdict. Until now it went straight to a run by itself against all selected tests. Survivors, and mutants that another unit cannot judge, still get that run. The detail names the units that did not run it, and `durations.sharedProcess.killedInsteadOfAlone` counts these mutants ([how-it-works.md](docs/how-it-works.md#several-mutants-in-one-process---shared-process)).
+
+### Added
+
+- A `moreInFirstRun` warning names the mutants that were run alone because the first run without mutants at the start of a shared process evaluated their switches more often than the second. In an app-hosted test target the app's first rendering of its screen does this; docs/speed.md shows a root view that keeps the screen out of the tests ([speed.md](docs/speed.md#a-host-app-that-draws-its-screen)). `classes.txt` of a shared process records the counts of such switches.
+
+### Fixed
+
+- With `--shared-process` or `--launch-directly`, the tool finds `__SIMRUNTIMEROOT__` for the simulator of each worker: from `simctl list runtimes`, read from its standard output alone, or else from the booted simulator. Before, the root came from one reading of the lists of `simctl`, and a run with `--workers` on Xcode 26 could fall back to `xcodebuild` with `directLaunchUnavailable` ("placeholder that is not known"). When the root still cannot be found, or a library in `DYLD_INSERT_LIBRARIES` is not under it, `directLaunchUnavailable` says why ([docs/how-it-works.md](docs/how-it-works.md)).
+
 ## [0.20.0] - 2026-12-16
 
 ### Added
