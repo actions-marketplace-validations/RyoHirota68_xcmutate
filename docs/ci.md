@@ -105,7 +105,7 @@ In a `pull_request` event the action mutates only the lines that the pull reques
 | `since` | Git ref for the diff; `none` for whole files | the base branch in a pull request, otherwise nothing |
 | `files` | Swift files to mutate. On one line, separated by spaces; or one per line, and then a path may hold spaces. Shell patterns are expanded | all tracked Swift files outside test directories |
 | `select-tests` | `none`, `auto` or `reach` | `none` |
-| `shared-process` | `true` for `--shared-process`, `auto` for `--shared-process auto` | `false` |
+| `shared-process` | `auto` for `--shared-process auto` (the tool's default), `true` for `--shared-process`, `false` for `--shared-process off` | `auto` |
 | `baseline-report` | JSON report of an earlier run: fail only for mutants that are undetected now and were not then | none |
 | `fail-under` | Fail when the score in percent is below this | none |
 | `fail-on-survived` | `true`: fail when a mutant is not detected | `false` |
@@ -209,7 +209,7 @@ A profile of `xcmutate.yml` holds run options. `xcmutate init` writes the destin
 - `--destination` in `args` counts as a destination given: no warning, and the action boots nothing.
 - Without `profile` and `destination`, the destination is `platform=macOS`, as before.
 - `xcrun simctl list devices available`, as a step of the job, lists the simulators of the runner.
-- The other options of the profile apply as written. `workers` in a nightly profile is the value for the Mac where `init` ran; set it for the runner.
+- The other options of the profile apply as written. `workers` in a nightly profile is the value for the Mac where `init` ran; set it for the runner. A standard GitHub macOS runner (three cores, seven GB) carries one simulator: two workers there finished fewer mutants in the same time than one ([speed.md](speed.md#two-workers-on-a-small-machine)).
 
 ```yaml
 - uses: RyoHirota68/xcmutate@v0.20.0

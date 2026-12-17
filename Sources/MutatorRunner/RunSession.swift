@@ -59,6 +59,9 @@ public struct RunConfiguration: Sendable {
     /// `--shared-process auto`: decide after the baseline whether shared processes are expected to save time
     /// (`SharedProcessChoice`); `sharedProcess` is false then.
     public var sharedProcessAuto = false
+    /// True when none of `--shared-process`, `--shared-process auto` and `--shared-process off` was given, so that the
+    /// mode is the default (`auto`): the messages say so and how to leave shared processes out.
+    public var sharedProcessByDefault = false
     /// False (`--no-narrow-gate`): both runs without mutants at the start of a shared process run the whole selection.
     /// True: with narrowed tests, the second runs only the suites of the process's mutants.
     public var narrowGate = true
@@ -786,8 +789,17 @@ public final class RunSession {
         var destinations = [config.xcode.destination] + config.additionalDestinations
         var createdSimulators: [SimulatorWorkers.Device] = []
         defer { createdSimulators.forEach { SimulatorWorkers.delete($0.udid) } }
+        // The rule is for simulators (`swift test` and macOS run no simulator per worker)
+        let workerCount = max(config.workers, destinations.count)
+        if workerCount > 1, config.xcode.runner == .xcodebuild, SimulatorCheck.simulator(forDestination: config.xcode.destination) != nil,
+           let message = Self.workersAboveMachine(workers: workerCount, cores: ProcessInfo.processInfo.activeProcessorCount,
+                                                  memoryGB: Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)) {
+            progress("warning: \(message)")
+            warnings.append(RunWarning(kind: "workersAboveMachine", message: message))
+        }
         if config.workers > destinations.count {
             let missing = config.workers - destinations.count
+            RunProgress.begin("workers")
             if let udid = SimulatorCheck.simulator(forDestination: config.xcode.destination)?.udid {
                 let removed = SimulatorWorkers.removeOrphans()
                 if !removed.isEmpty { progress("removed \(removed.count) worker simulators left by earlier runs: \(removed.joined(separator: ", "))") }
@@ -874,7 +886,7 @@ public final class RunSession {
                                              mutants: toRun.count, timeouts: timeouts, baselineSeconds: baselineOutcome.duration, secondRun: secondRun)
             durations.sharedProcessChoice = choice
             sharedChosen = choice.used
-            progress("--shared-process auto: \(choice.reason)")
+            progress("--shared-process auto\(config.sharedProcessByDefault ? " (the default; --shared-process off: one process per mutant)" : ""): \(choice.reason)")
         }
         // The tool's driver: for shared processes, or for `--launch-directly` (one process per mutant, started by the tool)
         let cleanup = config.removeCrashReports ? CrashReportCleanup() : nil
@@ -916,8 +928,8 @@ public final class RunSession {
                 }
             }
             if let sharedUnavailable {
-                progress("--shared-process cannot be used (\(sharedUnavailable)); running every mutant in a process of its own")
-                warnings.append(RunWarning(kind: "sharedProcessUnavailable", message: "--shared-process was not used: \(sharedUnavailable). Every mutant was run in a process of its own."))
+                progress("shared processes cannot be used (\(sharedUnavailable)); running every mutant in a process of its own")
+                warnings.append(RunWarning(kind: "sharedProcessUnavailable", message: Self.sharedProcessUnavailableMessage(sharedUnavailable, byDefault: config.sharedProcessByDefault)))
             }
             if config.launchDirectly {
                 let message = "--launch-directly was not used: shared processes run the mutants, and they start the test host themselves already."
@@ -1300,6 +1312,16 @@ public final class RunSession {
 
     /// The choice of `--shared-process auto`. A run that is continued (`--resume`) keeps the choice of the run it
     /// continues, which is kept in the work directory: the observations in the journal were made in that mode.
+    /// The warning `workersAboveMachine`: more workers than this Mac carries at once (`ProjectSetup.workersForMachine`).
+    /// The verdicts stay the same; only the time suffers, since the workers' runs slow each other down.
+    static func workersAboveMachine(workers: Int, cores: Int, memoryGB: Int) -> String? {
+        let carried = ProjectSetup.workersForMachine(cores: cores, memoryGB: memoryGB)
+        guard workers > 1, workers > carried else { return nil }
+        return "\(workers) workers on a Mac with \(cores) cores and \(memoryGB) GB of memory, which carries \(carried) (one per four cores and eight GB). "
+            + "Their runs slow each other down, and the run can take longer than with \(carried == 1 ? "one worker" : "\(carried) workers"): "
+            + "on a GitHub macOS runner with three cores and seven GB, two workers finished fewer mutants in the same time than one. The verdicts are not affected."
+    }
+
     func sharedProcessChoice(units: Int, mutants: Int, timeouts: TimeoutPolicy, baselineSeconds: Double, secondRun: Double?) -> RunDurations.SharedProcessChoice {
         let file = config.workDirectory.appendingPathComponent("shared-process-choice.json")
         if config.resume, let data = try? Data(contentsOf: file),
@@ -1315,6 +1337,13 @@ public final class RunSession {
                                                 secondRunSeconds: units == 1 ? secondRun : nil, units: units)
         if let data = try? JSONEncoder().encode(choice) { try? data.write(to: file) }
         return choice
+    }
+
+    /// The warning `sharedProcessUnavailable`. When shared processes were not asked for (the default mode, `auto`), it
+    /// says so and how to leave them out, which gives the same verdicts without the attempt.
+    static func sharedProcessUnavailableMessage(_ reason: String, byDefault: Bool) -> String {
+        "Shared processes\(byDefault ? " (the default, --shared-process auto)" : "") were not used: \(reason). Every mutant was run in a process of its own."
+            + (byDefault ? " The verdicts are not affected; --shared-process off leaves shared processes out from the start." : "")
     }
 
     /// With one process per mutant, each detection is followed by a launch of the test host without mutants. When
