@@ -8,7 +8,7 @@ public struct JSONReport: Encodable {
     public init(report: RunReport) { self.report = report }
 
     enum CodingKeys: String, CodingKey {
-        case version, keyVersion, tool, startedAt, finishedAt, commit, scope, score, reachedScore, unevaluatedCount, counts, fileScores, declarations, declarationsIncomplete, root, files, skippedFiles,
+        case version, keyVersion, tool, startedAt, finishedAt, commit, scope, score, reachedScore, scoreInterval, unevaluatedCount, counts, fileScores, declarations, declarationsIncomplete, root, files, skippedFiles,
              excluded, baseline, durations, testSelection, acceptance, interrupted, timeLimitReached, gateDecidedEarly, gateDecision, settings, reproduction, sampling, shard, mergedShards, pendingKeys, resumedCount, reuse,
              results, ignored, ignoredByReason, warnings
     }
@@ -24,6 +24,7 @@ public struct JSONReport: Encodable {
         try c.encode(report.scope, forKey: .scope)
         try c.encode(report.score, forKey: .score)
         try c.encode(report.reachedScore, forKey: .reachedScore)
+        try c.encodeIfPresent(report.scoreInterval, forKey: .scoreInterval)
         // Mutants without a verdict (RunnerError, NotActivated): not in either score. Not 0: the scores are those of the rest
         try c.encode(report.unevaluatedCount, forKey: .unevaluatedCount)
         try c.encode(report.counts, forKey: .counts)
@@ -69,7 +70,8 @@ public struct AgentReport: Encodable {
     /// `ignored` and `ignoredCount`; `scope` is `only` for a run with --only (it was `diff`, with `selection: only`)
     /// 6: `complete` and `incompleteReasons`, `sampling` (--max-mutants) and `shard` (--shard), so that a report of a
     /// part of the selection is not read as that of all of it
-    public var version = 6
+    /// 7: `infection` on `notDetected` gaps, with `fixes.notInfected` / `fixes.infected`
+    public var version = 7
     /// `diff` (--since), `files`, `all`, or `only` (--only)
     public var scope: String
     /// Every mutant of the run with its verdict, in the order of the run.
@@ -123,6 +125,9 @@ public struct AgentReport: Encodable {
         public var candidates: Int
         /// The number left out (`candidates - limit`).
         public var omittedCount: Int
+        /// The 95 % interval of the score of the whole selection (`RunReport.scoreInterval`); absent when the sample
+        /// was cut short.
+        public var scoreInterval: RunReport.ScoreInterval?
     }
 
     public struct Shard: Encodable {
@@ -171,6 +176,9 @@ public struct AgentReport: Encodable {
         /// true: the mutant passed the tests that reach it and was not run against the other tests
         /// (`--select-tests reach --no-recheck-survivors`). See `fixes.narrowedOnly`.
         public var narrowedOnly: Bool?
+        /// For a `notDetected` gap, when it is known: `notInfected` (no test input made the mutated value differ: add an
+        /// input) or `infected` (it differed and no test failed: add an assertion). See `fixes`.
+        public var infection: String?
     }
 
     static let maxScopeLines = 80
@@ -190,7 +198,7 @@ public struct AgentReport: Encodable {
         counts = report.counts
         interrupted = report.interrupted
         pendingCount = report.pendingKeys.count
-        sampling = report.sampling.map { Sampling(limit: $0.limit, candidates: $0.candidates, omittedCount: $0.omittedKeys.count) }
+        sampling = report.sampling.map { Sampling(limit: $0.limit, candidates: $0.candidates, omittedCount: $0.omittedKeys.count, scoreInterval: report.scoreInterval) }
         shard = report.shard.map { Shard(index: $0.index, count: $0.count, candidates: $0.candidates) }
         var reasons: [String] = []
         if report.interrupted {
@@ -275,9 +283,15 @@ public struct AgentReport: Encodable {
                 originalExpression: original.isEmpty || original == m.original ? nil : original,
                 mutatedExpression: mutated.isEmpty || mutated == m.replacement ? nil : mutated,
                 coveredBy: r.coveredBy.map { Array($0.prefix(10)) },
-                narrowedOnly: r.narrowedOnly))
+                narrowedOnly: r.narrowedOnly,
+                infection: r.infection?.rawValue))
             if r.narrowedOnly == true {
                 fixes["narrowedOnly"] = ReportText.narrowedOnlyHint
+            }
+            switch r.infection {
+            case .infected: fixes["infected"] = ReportText.infectedHint
+            case .notInfected: fixes["notInfected"] = ReportText.notInfectedHint
+            case nil: break
             }
             obligations[m.operator.rawValue] = m.operator.testObligation
         }
@@ -287,7 +301,7 @@ public struct AgentReport: Encodable {
         scopes = (unreached + rest).map { grouped[$0]! }
         // Hints only for the kinds of gap that the report holds (none when every mutant was detected)
         let kinds = Set(scopes.flatMap(\.gaps).map(\.gap))
-        fixes = fixes.filter { kinds.contains($0.key) || $0.key == "narrowedOnly" }
+        fixes = fixes.filter { kinds.contains($0.key) || ["narrowedOnly", "infected", "notInfected"].contains($0.key) }
 
         var warnings = report.warnings
         let errors = report.results.filter { $0.status == .runnerError || $0.status == .notActivated }
@@ -307,6 +321,18 @@ extension String {
 }
 
 /// Summary for humans.
+/// The sentence about the score of the whole selection that a sample gives.
+enum SampleText {
+    static func interval(_ report: RunReport) -> String? {
+        guard report.sampling != nil else { return nil }
+        guard let score = report.score, let interval = report.scoreInterval else {
+            return report.score == nil ? nil : "The score of the whole selection is not estimated: the sample was cut short."
+        }
+        func percent(_ value: Double) -> String { String(format: "%.0f%%", value * 100) }
+        return "Score of the whole selection, estimated from the sample: \(percent(score)), 95% interval \(percent(interval.low)) to \(percent(interval.high))."
+    }
+}
+
 public enum TextReport {
     public static func render(_ report: RunReport) -> String {
         var out: [String] = []
@@ -314,7 +340,8 @@ public enum TextReport {
         let order = ["Killed", "Crash", "Timeout", "Survived", "NotReached", "Accepted", "CompileError", "NotActivated", "RunnerError", "Ignored"]
         out.append("\(ToolInfo.name) \(report.tool.version): \(report.results.count) mutant\(report.results.count == 1 ? "" : "s") (scope: \(report.scope))" + (report.interrupted ? " — \(report.gateDecidedEarly == true ? "GATE DECIDED" : report.timeLimitReached == true ? "TIME LIMIT REACHED" : "INTERRUPTED"), \(report.pendingKeys.count) not run" : ""))
         if let sampling = report.sampling {
-            out.append("  sample: \(sampling.limit) of \(sampling.candidates) mutants, chosen by their stable keys (--max-mutants); the others were not examined")
+            out.append("  sample: \(sampling.limit) of \(sampling.candidates) mutants, chosen by their stable keys and spread over the files (--max-mutants); the others were not examined")
+            if let line = SampleText.interval(report) { out.append("  " + line) }
         }
         if let shard = report.shard {
             out.append("  shard \(shard.index) of \(shard.count): \(report.results.count + report.pendingKeys.count) of \(shard.candidates) mutants; the score is that of this shard (`\(ToolInfo.name) merge` combines the shards)")
@@ -408,6 +435,7 @@ public enum TextReport {
             out.append("")
             let selected = ReportText.restricted(report)
             out.append(selected ? "Survived / not reached (among the selected tests only):" : "Survived / not reached:")
+            if let split = ReportText.infectionSplit(report) { out.append("  (\(split))") }
             for r in survivors {
                 let m = r.mutant
                 out.append("  \(m.file):\(m.start.line):\(m.start.column) [\(r.status.rawValue)\(r.narrowedOnly == true ? ", not run against all tests" : "")] \(m.operator.rawValue) \(ReportText.change(m))  (\(m.enclosingDecl))")
@@ -485,7 +513,16 @@ enum ReportText {
         if result.narrowedOnly == true {
             return "Run again without --no-recheck-survivors before writing a test."
         }
-        switch result.mutant.operator {
+        switch result.infection {
+        case .infected: return "A test input changes this value and no test fails: assert on the result it leads to, or accept the mutant if no result can differ."
+        case .notInfected: return "No test input changes this value. " + operatorStep(result.mutant.operator)
+        case nil: return operatorStep(result.mutant.operator)
+        }
+    }
+
+    /// What a test must do for each kind of change, in short.
+    static func operatorStep(_ op: MutationOperator) -> String {
+        switch op {
         case .boundary: return "Test the exact boundary and assert on the result."
         case .equalityFlip: return "Test equal and unequal values and check what depends on the comparison."
         case .logicalConnector: return "Make just one operand true and check the result."
@@ -506,8 +543,24 @@ enum ReportText {
         case .tryOptionalNil: return "Make the call succeed and check its effect."
         case .conditionConstant: return "Make the condition true and check the effect of the branch."
         case .guardRemoval: return "Make the guard fail and check the early exit."
+        case .collectionMethod: return "Use input whose ends differ, or that the filter or sort changes, and check the result."
         }
     }
+
+    /// How the Survived divide by infection, or nil when nothing is known about it.
+    static func infectionSplit(_ report: RunReport) -> String? {
+        let survived = report.results.filter { $0.status == .survived }
+        let notInfected = survived.filter { $0.infection == .notInfected }.count
+        let infected = survived.filter { $0.infection == .infected }.count
+        guard notInfected + infected > 0 else { return nil }
+        let unknown = survived.count - notInfected - infected
+        return "of \(survived.count) Survived, \(notInfected) never had a different value in the tests (they need an input), \(infected) had one that no test checked (they need an assertion)"
+            + (unknown > 0 ? ", \(unknown) not known" : "")
+    }
+
+    /// What `MutantResult.infection` means, for the reports that explain.
+    static let notInfectedHint = "The tests run this code, but never with an input for which the change gives a different value (checked by evaluating both versions in a run without mutants): add a test with such an input (the exact boundary, the operand that decides, the other case) and assert on the result. If no input can make the two values differ, the mutant is equivalent."
+    static let infectedHint = "A test ran this code with an input for which the change gives a different value, and no test failed: nothing checks what depends on that value. Assert on the result it leads to (return value, state, output) in a test that runs it. If the different value cannot change any result, the mutant is equivalent."
 
     /// What a Survived that rests on narrowed tests alone means, for the reports that explain.
     static let narrowedOnlyHint = "This mutant passed the tests that reach it and was not run against the other tests (--no-recheck-survivors). A test that does not run this code but reads state that such a test leaves behind may already detect it: before writing a test, run again without --no-recheck-survivors (or run all tests with the change applied by hand)."
@@ -699,7 +752,7 @@ public enum MarkdownReport {
             out.append("")
         }
         if let sampling = report.sampling {
-            out.append("> **Sample**: \(sampling.limit) of \(sampling.candidates) mutants were examined, chosen by their stable keys (`--max-mutants`). The numbers below are those of the sample.")
+            out.append("> **Sample**: \(sampling.limit) of \(sampling.candidates) mutants were examined, chosen by their stable keys and spread over the files (`--max-mutants`). The numbers below are those of the sample." + (SampleText.interval(report).map { " " + $0 } ?? ""))
             out.append("")
         }
         if let shard = report.shard {
@@ -765,6 +818,10 @@ public enum MarkdownReport {
                 out.append("| `\(cell(m.file)):\(m.start.line):\(m.start.column)` | \(r.status.rawValue)\(r.narrowedOnly == true ? " (not run against all tests)" : "") | \(m.operator.rawValue) | \(cell(ReportText.change(m))) | `\(cell(m.key))` |")
             }
             if survivors.count > maxListed { out.append("\n… \(survivors.count - maxListed) more (see the JSON report)") }
+            if let split = ReportText.infectionSplit(report) {
+                out.append("")
+                out.append(split.prefix(1).uppercased() + split.dropFirst() + ".")
+            }
             let narrowedOnly = survivors.filter { $0.narrowedOnly == true }.count
             if narrowedOnly > 0 {
                 out.append("")
@@ -951,7 +1008,11 @@ public struct StrykerReport: Encodable {
             case .timeout: status = "Timeout"
             case .survived:
                 status = "Survived"
-                if r.narrowedOnly == true { reason = "passed the tests that reach it; not run against all tests (--no-recheck-survivors)" }
+                if r.narrowedOnly == true {
+                    reason = "passed the tests that reach it; not run against all tests (--no-recheck-survivors)"
+                } else if let infection = r.infection {
+                    reason = infection == .infected ? "a test changed the value and no test failed: nothing checks it" : "the tests reach it, but no test input changed the value"
+                }
             case .notReached: status = "NoCoverage"
             case .compileError: status = "CompileError"
             case .accepted: status = "Ignored"; reason = "accepted as equivalent (\(AcceptedFile.defaultName))"

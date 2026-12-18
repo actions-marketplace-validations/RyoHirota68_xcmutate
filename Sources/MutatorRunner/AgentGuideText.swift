@@ -32,7 +32,7 @@ Look for instructions first (`CLAUDE.md`, `AGENTS.md`, the README, a CI workflow
 2. The scheme. Run `xcodebuild -list` (in the package directory, or with `-workspace` / `-project`). For a package it is usually the product's name when the package declares exactly one product, and `<package name>-Package` otherwise. A line `IDERunDestination: Supported platforms for the buildables in the current scheme is empty.` in its output is harmless.
 3. The destination.
    - Code that does not need iOS (a package, a framework without UIKit): `--destination 'platform=macOS'`.
-   - An app, or tests hosted by an app: an iOS simulator, as `--destination 'id=<UDID>'`. Ask the user which simulator to use. It must be booted before the run (`xcrun simctl boot <UDID>`); ask before you boot one.
+   - An app, or tests hosted by an app: an iOS simulator, as `--destination 'id=<UDID>'`. Ask the user which simulator to use. When it is shut down, `run` boots it for the run and shuts it down again at the end; a booted one is left running.
 4. The unit-test target. UI tests are not supported. If the scheme has a UI test target, leave it out with `--only-testing <UnitTestTarget>`.
 5. The base of the diff: the branch this work will be merged into, usually `origin/main` or `origin/develop`. If the repository has no remote, use the local branch (`main`).
 6. Whether the project needs a step before it builds (for example `xcodegen generate`). If so, pass it as `--prepare '<command>'`. Files that git ignores are not in the tool's work copy; create them in `--prepare` too.
@@ -80,7 +80,7 @@ xcmutate run --since <base> \
 ```
 
 - `--since <base>` limits the run to the lines changed since the merge base with `<base>`. Uncommitted changes and untracked files count.
-- `--max-mutants 50` and `--time-limit 20m` bound the first run. With more than 50 mutants the tool examines a sample; `sampling` in the report says how many were left out. When the time is up the tool stops and reports what it has; `pendingCount` says how many were not run.
+- `--max-mutants 50` and `--time-limit 20m` bound the first run. With more than 50 mutants the tool examines a sample; `sampling` in the report says how many were left out, and `sampling.scoreInterval` the range in which the score of all of them lies (95 %). When the time is up the tool stops and reports what it has; `pendingCount` says how many were not run.
 - `agent.json` is the report you read: the gaps, and the result of every mutant by key (`results[]`). `report.json` is the full report; `accept` reads it in step 7. Progress goes to standard error.
 - The tool works on a copy of the repository and does not modify the working tree.
 - `progress.jsonl` says how far the run is, one JSON object per line. If you expect the run to take more than a few minutes and can run it in the background, do so, and read the last lines of the file every few minutes. Tell the user the phase (`phaseStart`: build, baseline, mutants), how many mutants have a result (`index` and `total` of the last `mutant` line) and the time left (`remainingSeconds`). A `heartbeat` line comes when nothing else has happened for a minute; its `hint` says how far a long build or baseline is. The run is over when a `runEnd` line with `exitCode` is there; then read `agent.json`.
@@ -130,6 +130,7 @@ The gaps are in `scopes[]`, one entry per function:
 | `gaps[].gap` | `notReached`: no test runs this code. `notDetected`: tests run it and still pass |
 | `gaps[].line`, `column`, `mutator`, `original`, `replacement` | The change |
 | `gaps[].coveredBy` | With `--select-tests reach`: the tests that run this code |
+| `gaps[].infection` | On a `notDetected` gap, when known: `notInfected` (no test input changed the value: an input is missing) or `infected` (a test changed the value and nothing failed: an assertion is missing) |
 | `obligations[<mutator>]` | What a test must tell apart to detect this kind of change |
 | `counts` | How many mutants had each result |
 | `results[]` | `key` and `status` of every mutant of the run |
@@ -144,7 +145,7 @@ Work function by function. Read the function, its comments and its existing test
 Otherwise:
 
 - `notReached`: add a test that executes the code. Do this first; the other gaps of the function then become `notDetected` or disappear.
-- `notDetected`: read `obligations[<mutator>]`. Add the input it describes, or make an existing assertion stricter. For `boundary`, use the boundary value itself as an input.
+- `notDetected`: read `obligations[<mutator>]`. Add the input it describes, or make an existing assertion stricter. For `boundary`, use the boundary value itself as an input. When the gap has `infection`, it says which of the two: `notInfected` needs a new input (an assertion alone cannot help, the value never changed), `infected` needs an assertion on the result in a test that already runs the code. If the different value cannot change any result, the mutant is equivalent (step 7).
 
 Write new tests in the same file and style as the existing ones. Tests you write must:
 

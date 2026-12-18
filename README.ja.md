@@ -107,10 +107,9 @@ Survived のミュータントが抜けです。`>` を `>=` に変えても、�
 xcmutate run --package . --scheme <scheme> --destination 'platform=macOS'
 ```
 
-iOS シミュレータ上のアプリでは、先にシミュレータを起動して、起動したままにしておきます。起動していないとミュータント1個ごとに起動し直すので、数倍遅くなります。`--since origin/main` で、変更した行だけを対象にします。
+iOS シミュレータ上のアプリでは、シミュレータを指定します。止まっているシミュレータは、実行の始めに 1 回だけ起動し、終わりに止めて元に戻します。そうしないと `xcodebuild` がミュータント1個ごとに起動し直すので、数倍遅くなります。`--since origin/main` で、変更した行だけを対象にします。
 
 ```bash
-xcrun simctl boot "iPhone 17 Pro"
 xcmutate run --since origin/main --workspace App.xcworkspace --scheme App \
   --destination 'platform=iOS Simulator,name=iPhone 17 Pro' --only-testing AppTests
 ```
@@ -184,7 +183,7 @@ Swift のミューテーションテストツールとしては [Muter](https://
 | [Limitations](docs/limitations.md) | 対応していないこと、まだ確認できていないこと、既知の問題 |
 | [Reports](docs/reports.md) | 結果の種類、スコア、レポートの形式、警告、ゲートと終了コード |
 | [Configuration](docs/configuration.md) | 設定ファイル（`xcmutate.yml`）、どのファイルを書き換えるか、無効化コメント |
-| [Operators](docs/operators.md) | 27 個のミューテーション演算子（既定で有効なのは 19 個）と、既定を決める基準 |
+| [Operators](docs/operators.md) | 28 個のミューテーション演算子（既定で有効なのは 19 個）と、既定を決める基準 |
 | [Speed](docs/speed.md) | 計測値と、実行を速くする方法 |
 | [Examples](docs/examples.md) | GitHub Action の結果の見え方を示す GitHub 上の 9 本のプルリクエスト（注記、プルリクエストのコメント、ゲート、iOS アプリ、Linux、分割実行） |
 | [CI](docs/ci.md) | GitHub Action、ワークフローの例、シェルスクリプト、時間の予算 |

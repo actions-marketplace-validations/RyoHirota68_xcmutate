@@ -37,7 +37,7 @@ Without `--report`, the files go to `<work-dir>/report/`; the run prints the wor
 
 | I want to… | Use | Details |
 |---|---|---|
-| keep a run on a simulator from booting it for every mutant | `xcrun simctl boot <UDID>` before the run | [speed.md](speed.md#2-boot-the-simulator-first) |
+| keep a run on a simulator from booting it for every mutant | nothing: `run` boots a shut-down simulator once and shuts it down at the end; `xcrun simctl boot <UDID>` beforehand keeps it running between runs | [speed.md](speed.md#2-a-booted-simulator) |
 | make a run with many tests faster | `--select-tests reach --shared-process` | [speed.md](speed.md#3-run-only-the-tests-that-matter) |
 | run many mutants in one test process | nothing: the tool decides by default (`--shared-process auto`); `--shared-process` to use them always | [speed.md](speed.md#5-several-mutants-per-process---shared-process) |
 | give every mutant a test process of its own (the default up to 0.20.0) | `--shared-process off` | [usage.md](usage.md#--shared-process) |
@@ -62,6 +62,7 @@ Without `--report`, the files go to `<work-dir>/report/`; the run prints the wor
 |---|---|---|
 | run in GitHub Actions | `uses: RyoHirota68/xcmutate@<version>` | [ci.md](ci.md#github-actions-the-action) |
 | run in another CI system | [`examples/ci.sh`](../examples/ci.sh) | [ci.md](ci.md#without-the-action-plain-shell) |
+| run in Xcode Cloud, Bitrise or GitLab CI | [`examples/ci-services/`](../examples/ci-services) | [ci.md](ci.md#xcode-cloud-bitrise-and-gitlab-ci) |
 | fail CI when any mutant is undetected | `--fail-on-survived` | [ci.md](ci.md#exit-codes) |
 | fail CI when the score is below a threshold | `--fail-under 80` | [ci.md](ci.md#exit-codes) |
 | fail CI only on new gaps | `--baseline-report main.json` | [ci.md](ci.md#no-new-gaps-a-baseline-report) |

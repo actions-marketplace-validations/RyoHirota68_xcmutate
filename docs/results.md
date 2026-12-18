@@ -17,6 +17,8 @@ Survived and NotReached are the *gaps*. The rest of this page is mostly about th
 
 The tests ran the changed line, and every test still passed. Either no test uses an input for which the change makes a difference, or a test uses one but does not check the result that changes.
 
+For most comparisons and Boolean expressions the report says which of the two it is: the next step starts with "No test input changes this value" (add an input) or "A test input changes this value and no test fails" (add an assertion), and the JSON reports carry `infection` ([reports.md](reports.md#why-a-mutant-survived)).
+
 Start from the line of the report:
 
 ```
@@ -55,6 +57,7 @@ The kind of change is the operator name in the report (`boundary` above). [opera
 | `ternary-swap`, `switch-case-removal` | The other branch, or `default`, is taken | A test for the case that now falls through |
 | `loop-control`, `early-return` | A loop stops too early or too late | Input where the loop meets the element that matters, not as the first or last element |
 | `normalization-removal` | `lowercased()`, `trimmingCharacters(in:)` and the like are removed | Input that the normalization changes: mixed case, surrounding spaces |
+| `collection-method` | `first` ↔ `last`, `hasPrefix` ↔ `hasSuffix`, `min()` ↔ `max()` and the like, or a `filter`, `sorted` or `reversed()` removed | Input whose two ends differ, with an element that the filter drops, or in an order that the sort or the reversal changes |
 
 ### A function with several survivors
 

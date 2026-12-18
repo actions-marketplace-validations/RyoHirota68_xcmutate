@@ -199,7 +199,7 @@ struct CommonOptions: ParsableArguments {
 
     /// Processes all files. IDs are sequential from 0 across files.
     /// - Parameter packageDirectory: from `packageDirectory(_:)`: the files that --since chooses are those below it.
-    func processAll(packageDirectory: String? = nil) throws -> [FileResult] {
+    func processAll(packageDirectory: String? = nil, observeInfection: Bool = false) throws -> [FileResult] {
         let changed = try since.map { try GitDiff.changedLines(since: $0, root: rootURL) }
         var files = files
         if files.isEmpty {
@@ -224,7 +224,7 @@ struct CommonOptions: ParsableArguments {
         }
         var options = try generatorOptions()
         OperatorDeclarationSources.apply(to: &options, root: rootURL, extraFiles: files)
-        let processor = FileProcessor(options: options)
+        let processor = FileProcessor(options: options, observeInfection: observeInfection)
         var results: [FileResult] = []
         var nextID = 0
         for file in files {
@@ -520,6 +520,9 @@ struct Instrument: ParsableCommand {
     @Option(help: "Write the mutant manifest (JSON) to this path.")
     var manifest: String?
 
+    @Flag(help: "Also write the comparison of mutated and original values that `run` builds for its run after the verdicts. `run` falls back to the file without it when it does not compile; this command does not.")
+    var recordInfection = false
+
     func validate() throws {
         if inPlace == (outputDir != nil) {
             throw ValidationError("Specify exactly one of --in-place or --output-dir.")
@@ -528,7 +531,7 @@ struct Instrument: ParsableCommand {
     }
 
     func run() throws {
-        let results = try common.processAll()
+        let results = try common.processAll(observeInfection: recordInfection)
         var failed = false
         for r in results {
             if !r.verification.isValid {
@@ -781,6 +784,9 @@ struct SpeedOptions: ParsableArguments {
     @Flag(name: .customLong("no-stop-at-first-failure"), help: "With --shared-process: run a mutant that runs by itself against all selected tests to the end under xcodebuild. By default such a run goes to the tool's driver and stops at its first failing test, which is enough for Killed.")
     var noStopAtFirstFailure = false
 
+    @Flag(name: .customLong("no-killer-suites-first"), help: "With --select-tests reach: run a mutant that runs by itself against all selected tests against them at once. By default, when tests detected other mutants of its declaration (or it, in the run that --reuse keeps), their suites run first, by themselves, where the baseline's times say that this is likely to save time; a detection there is the result, as for narrowed tests, otherwise the mutant runs against all selected tests.")
+    var noKillerSuitesFirst = false
+
     @Flag(name: .customLong("no-narrow-gate"), help: "With --shared-process and --select-tests reach: make both runs without mutants at the start of a shared process of all selected tests. By default the second runs only the suites that the process's mutants reach.")
     var noNarrowGate = false
 
@@ -865,6 +871,9 @@ struct LimitOptions: ParsableArguments {
 struct OtherOptions: ParsableArguments {
     @Flag(help: "At the end of the run, move the crash reports that its own test hosts wrote from ~/Library/Logs/DiagnosticReports to the run's logs (deleted with them two runs later). Only hosts that the tool started on a simulator (--shared-process, --launch-directly) can be matched; every other report stays.")
     var removeCrashReports = false
+
+    @Flag(inversion: .prefixedNo, help: "After every verdict, run the tests that reach the Survived once more without mutants, record for each expression mutant that can be evaluated without effects whether its value ever differed from the original one, and tell in the reports whether a Survived needs a new input or a new assertion (on by default; not with --time-limit). Nothing that decides a verdict depends on it. --no-record-infection leaves the comparison out of the build and the run.")
+    var recordInfection = true
 
     @Option(help: "Work directory: the copy of the sources, the build, logs and reports (default: ~/Library/Caches/\(ToolNaming.cacheDirectoryName)/<hash>.noindex, one per repository, shared by its worktrees). `\(ToolInfo.name) clean` removes it.")
     var workDir: String?
@@ -1058,6 +1067,7 @@ struct Run: ParsableCommand {
         if speed.launchDirectly, sharedProcess { throw ValidationError("--launch-directly is for runs without shared processes (shared processes start the test host themselves already): leave out --shared-process, or give --shared-process off.") }
         if speed.launchDirectly, runner != .xcodebuild { throw ValidationError("--launch-directly needs xcodebuild as the runner.") }
         if speed.noStopAtFirstFailure, !sharedProcess { throw ValidationError("--no-stop-at-first-failure needs \(notOff).") }
+        if speed.noKillerSuitesFirst, !selectTests.narrowsByReach { throw ValidationError("--no-killer-suites-first needs --select-tests reach.") }
         if speed.noNarrowGate, !sharedProcess || !selectTests.narrowsByReach { throw ValidationError("--no-narrow-gate needs \(notOff) and --select-tests reach.") }
         if let recheckSurvivors, !selectTests.narrowsByReach { throw ValidationError("--\(recheckSurvivors ? "" : "no-")recheck-survivors needs --select-tests reach.") }
         _ = try reportOutputs(workURL: URL(fileURLWithPath: "/"), cwd: URL(fileURLWithPath: "/"))
@@ -1391,7 +1401,9 @@ struct Run: ParsableCommand {
         config.directLaunch = !noDirectLaunch
         config.narrowGate = !speed.noNarrowGate
         config.stopAtFirstFailure = !speed.noStopAtFirstFailure
+        config.killerSuitesFirst = !speed.noKillerSuitesFirst
         config.removeCrashReports = other.removeCrashReports
+        config.recordInfection = other.recordInfection
         config.launchDirectly = speed.launchDirectly
         config.reuse = reuse
         config.confirmKills = confirmKills
@@ -2015,10 +2027,10 @@ enum OperatorDeclarationSources {
     }
 
     /// Collects what the generator needs from the other files of the project: operator declarations, the names of
-    /// functions that do not return, and the names of result builder types.
+    /// functions that do not return, the names of result builder types, and members named as the methods of `collection-method`.
     static func apply(to options: inout GeneratorOptions, root: URL, extraFiles: [String]) {
         let sources = sources(root: root, extraFiles: extraFiles)
         options.extraOperatorDeclarations = OperatorDeclarations.extract(from: sources)
-        ProjectDeclarations.scan(sources: sources).apply(to: &options)
+        ProjectDeclarations.scan(sources: sources, memberNames: options.operators.contains(.collectionMethod)).apply(to: &options)
     }
 }

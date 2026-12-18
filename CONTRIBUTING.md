@@ -81,7 +81,7 @@ scripts/verify-fixture.sh <SIMULATOR-UDID> --select-tests reach    # the same wi
 scripts/verify-fixture-units.sh <SIMULATOR-UDID> [--shared-process]  # two test-plan configurations, two unit-test targets
 ```
 
-It runs every mutant with `xcmutate run` and compares each result with `expected.json`, together with the number of builds, the excluded files and the kinds of warnings. Every expectation must match, and no result may lack an expectation (the units script checks the `unitsExpected` fields). The scripts pass `--shared-process off` unless their arguments name a `--shared-process` option (or `--launch-directly`), so that their expectations stay those of one process per mutant. After a run with `--shared-process`, compare its report with that of one process per mutant using `scripts/compare-reports.py`: every verdict must be the same. You provide the simulator and boot it first (`xcrun simctl boot <UDID>`); otherwise `xcodebuild` boots and shuts it down for every mutant and the run takes several times longer. Everything it produces stays under `.build/`.
+It runs every mutant with `xcmutate run` and compares each result with `expected.json`, together with the number of builds, the excluded files and the kinds of warnings. Every expectation must match, and no result may lack an expectation (the units script checks the `unitsExpected` fields). The scripts pass `--shared-process off` unless their arguments name a `--shared-process` option (or `--launch-directly`), so that their expectations stay those of one process per mutant. After a run with `--shared-process`, compare its report with that of one process per mutant using `scripts/compare-reports.py`: every verdict must be the same. You provide the simulator; `run` boots it if it is shut down and shuts it down again at the end. Booting it first (`xcrun simctl boot <UDID>`) keeps it running between runs. Everything it produces stays under `.build/`.
 
 Smaller steps, useful while working:
 
@@ -197,6 +197,7 @@ It fetches public packages at fixed commits into `.build/campaign` (nothing of t
 | `test-scope`, `compare` | `scripts/verify-test-scope.sh` |
 | `init`, run options in the config file | `scripts/verify-init.sh`, and `init` on the fixture app with a simulator of your own |
 | `--confirm-kills restore` | The full fixture check with `--confirm-kills restore` on a simulator of your own |
+| `examples/ci.sh`, `examples/ci-services/` | `scripts/verify-ci-services.sh <SIMULATOR-UDID> <checkout of xcmutate-action-test>`; say in the pull request that the examples were not run on the services |
 | `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`, and for `action/run.sh` and `action/compare-tests.py` also `scripts/verify-action-compare.sh` (CI runs it as well); say in the pull request that the change was not run on GitHub, or where it was |
 | `scripts/make-release.sh`, `packaging/`, `.github/workflows/release.yml`, `Package.swift` | `scripts/make-release.sh` |
 | `Fixtures/SampleApp` | `swift test` and the full fixture check |

@@ -105,10 +105,9 @@ All options can also be given on the command line. For a Swift package, in the p
 xcmutate run --package . --scheme <scheme> --destination 'platform=macOS'
 ```
 
-For an app on an iOS simulator, boot the simulator first and leave it running; otherwise every mutant boots it again, which is several times slower. `--since origin/main` mutates only the lines you changed:
+For an app on an iOS simulator, name the simulator. When it is shut down, the run boots it once and shuts it down again at the end; otherwise `xcodebuild` would boot it for every mutant, which is several times slower. `--since origin/main` mutates only the lines you changed:
 
 ```bash
-xcrun simctl boot "iPhone 17 Pro"
 xcmutate run --since origin/main --workspace App.xcworkspace --scheme App \
   --destination 'platform=iOS Simulator,name=iPhone 17 Pro' --only-testing AppTests
 ```
@@ -182,7 +181,7 @@ Muter is the better choice if you want a tool with a longer history, need UI tes
 | [Limitations](docs/limitations.md) | What is not supported, what has not been verified yet, and known issues |
 | [Reports](docs/reports.md) | Result kinds, scores, report formats, warnings, gates and exit codes |
 | [Configuration](docs/configuration.md) | The config file (`xcmutate.yml`), which files are mutated, disable comments |
-| [Operators](docs/operators.md) | The 27 mutation operators (19 on by default) and the rule behind the defaults |
+| [Operators](docs/operators.md) | The 28 mutation operators (19 on by default) and the rule behind the defaults |
 | [Speed](docs/speed.md) | Measurements, and what makes a run faster |
 | [Examples](docs/examples.md) | Nine pull requests on GitHub that show what the action gives: warnings, the pull-request comment, gates, an iOS app, Linux, shards |
 | [CI](docs/ci.md) | The GitHub Action, example workflows, a shell script, time budgets |
