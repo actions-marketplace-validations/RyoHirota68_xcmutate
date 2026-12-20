@@ -7,7 +7,8 @@
 # 2. A copy with cases that must give each kind of result with swift test: a crash in an XCTest test and in a Swift
 #    Testing test (Crash), a loop that never ends (Timeout, and no test process left running afterwards), a mutant that
 #    does not compile (CompileError, removed by one rebuild), assertions that fail (Killed, with the assertion's
-#    message), and survivors.
+#    message), survivors, and a library that ends the test process with exit(1) and no failed test (RunnerError,
+#    whose detail names swift test and says what the process printed last).
 #
 # 3. LogicKit with --only-testing (one suite) and with --skip-testing (that suite), with both runners: the same
 #    verdicts, and the counts of tests that the baseline ran.
@@ -18,8 +19,8 @@
 #    started itself; the cases of step 2 give the same kinds of result there.
 #
 # On Linux (no xcodebuild, no Python) only the steps that need neither run, and the verdicts are compared with the
-# counts that xcodebuild gives on macOS: LogicKit, the cases of step 2, --workers 3, and the refusal of
-# --shared-process and --select-tests reach, which are macOS only.
+# counts that xcodebuild gives on macOS: LogicKit, --only-testing and --skip-testing, the cases of step 2,
+# --workers 3, and the refusal of --shared-process and --select-tests reach, which are macOS only.
 #
 # Reports and logs go to .build/swiftpm-runner/.
 set -uo pipefail
@@ -58,6 +59,14 @@ if [[ "$(uname)" == Linux ]]; then
   (cd "$OUT/same" && "$BIN" run --shared-process off --package . --runner swiftpm --workers 3 --work-dir "$OUT/work-workers" --report "text:$OUT/workers.txt" >"$OUT/workers.log" 2>&1)
   CHECK="--workers 3: the same counts, a clone of the build for each worker"
   check bash -c "[ -d '$OUT/work-workers/DerivedData/SwiftPM-w2' ] && grep -q '^  Killed 18, Survived 5, Ignored 1' '$OUT/workers.txt'"
+  # The tests that a run selects are the only ones that run: the baseline counts and the verdicts of xcodebuild on macOS
+  for option in only:3:'Killed 6, Survived 3, NotReached 14, Ignored 1' skip:3:'Killed 14, Survived 8, NotReached 1, Ignored 1'; do
+    IFS=: read -r name tests line <<<"$option"
+    (cd "$OUT/same" && "$BIN" run --shared-process off --package . --runner swiftpm --work-dir "$OUT/work-swiftpm" \
+      --$name-testing LogicKitTests/SubtotalTests --report "text:$OUT/swiftpm-$name.txt" >"$OUT/swiftpm-$name.log" 2>&1)
+    CHECK="--$name-testing LogicKitTests/SubtotalTests: the baseline ran $tests tests, $line (as on macOS)"
+    check bash -c "grep -q 'baseline passed: $tests tests' '$OUT/swiftpm-$name.log' && grep -q '^  $line\$' '$OUT/swiftpm-$name.txt'"
+  done
   CHECK="--shared-process and --select-tests reach are refused (exit code 64)"
   check bash -c "cd '$OUT/same' && ! '$BIN' run --package . --runner swiftpm --shared-process >/dev/null 2>&1; [ \$? -eq 0 ] && '$BIN' run --package . --runner swiftpm --select-tests reach 2>&1 | grep -q 'reach (macOS only)'"
   LINUX=1
@@ -128,16 +137,40 @@ import Testing
     #expect(Edge.join("a", "b") == "ab")
 }
 SWIFT
+# A library that ends the process when it is used wrongly, as some argument parsers do: with the condition negated,
+# the test's valid name is refused and the test process exits with status 1 in the middle of the test, without a
+# signal and without a failed test. No test is known to have failed, so the mutant gets no verdict
+cat >"$OUT/kinds/Sources/LogicKit/Exit.swift" <<'SWIFT'
+import Foundation
+
+public enum NameCheck {
+    public static func validated(_ name: String) -> String {
+        if name.hasPrefix("-") {
+            print("Invalid name '\(name)': it must not start with a dash")
+            exit(1)
+        }
+        return name
+    }
+}
+SWIFT
+cat >"$OUT/kinds/Tests/LogicKitTests/ExitTests.swift" <<'SWIFT'
+import LogicKit
+import Testing
+
+@Test func validNameIsKept() {
+    #expect(NameCheck.validated("name") == "name")
+}
+SWIFT
 git -C "$OUT/kinds" add -A
 git -C "$OUT/kinds" -c user.name=check -c user.email=check@example.invalid commit -q -m edge
 (cd "$OUT/kinds" && "$BIN" run --shared-process off --package . --runner swiftpm --work-dir "$OUT/work-kinds" --enable-operator arithmetic \
   --enable-operator compound-assignment --timeout-constant 15 --reporter json --json-output "$OUT/kinds.json" \
-  Sources/LogicKit/Edge.swift >"$OUT/kinds.log" 2>&1)
+  Sources/LogicKit/Edge.swift Sources/LogicKit/Exit.swift >"$OUT/kinds.log" 2>&1)
 CHECK="no test process of the run is left after the timeout"
 left="$(running "$OUT/work-kinds/DerivedData/SwiftPM/")"
 check test "$left" = 0
 if [[ -z "${LINUX:-}" ]]; then
-status() { /usr/bin/python3 -c 'import json,sys; r=[x for x in json.load(open(sys.argv[1]))["results"] if x["mutant"]["start"]["line"]==int(sys.argv[2]) and x["mutant"]["operator"]==sys.argv[3]]; print(r[0]["status"] if r else "none")' "$OUT/kinds.json" "$1" "$2"; }
+status() { /usr/bin/python3 -c 'import json,sys; r=[x for x in json.load(open(sys.argv[1]))["results"] if x["mutant"]["start"]["line"]==int(sys.argv[2]) and x["mutant"]["operator"]==sys.argv[3] and x["mutant"]["file"].endswith(sys.argv[4])]; print(r[0]["status"] if r else "none")' "$OUT/kinds.json" "$1" "$2" "${3:-Edge.swift}"; }
 CHECK="an XCTest test that crashes: Crash (ternary-swap of firstOrZero)"
 check test "$(status 3 ternary-swap)" = Crash
 CHECK="a Swift Testing test that crashes: Crash (boundary of head)"
@@ -147,14 +180,27 @@ check test "$(status 8 compound-assignment)" = Timeout
 CHECK="String + String turned into -: CompileError, with the compiler's message, and one rebuild"
 compile_status="$(status 13 arithmetic)"
 check bash -c "[ '$compile_status' = CompileError ] && /usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"durations\"][\"buildCount\"] == 2 and any(\"cannot be applied to two\" in (r.get(\"detail\") or \"\") for r in d[\"results\"]) else 1)' '$OUT/kinds.json'"
+CHECK="a library that ends the test process with exit(1): RunnerError, naming swift test and what it printed last (condition-negation of validated)"
+check /usr/bin/python3 - "$OUT/kinds.json" <<'PY'
+import json, sys
+r = [x for x in json.load(open(sys.argv[1]))["results"]
+     if x["mutant"]["file"].endswith("Exit.swift") and x["mutant"]["operator"] == "condition-negation"]
+d = (r[0].get("detail") or "") if r else ""
+print("    " + (r[0]["status"] if r else "none") + ": " + d[:300])
+sys.exit(0 if r and r[0]["status"] == "RunnerError"
+         and d.startswith("swift test exited with status 1 and no test failures were recorded")
+         and "it printed last: \"Invalid name 'name': it must not start with a dash\";" in d and "/logs/mutant-" in d else 1)
+PY
 CHECK="a failing XCTest assertion: Killed, with its message (boundary of countUp)"
 killed_status="$(status 7 boundary)"
 check bash -c "[ '$killed_status' = Killed ] && grep -q 'XCTAssertEqual failed' '$OUT/kinds.json'"
 
 fi
 if [[ -n "${LINUX:-}" ]]; then
-  CHECK="the cases with swift test: Killed 2, Crash 3, Timeout 1, CompileError 1 (as on macOS)"
-  check bash -c "grep -q '\"Crash\" : 3' '$OUT/kinds.json' && grep -q '\"Killed\" : 2' '$OUT/kinds.json' && grep -q '\"Timeout\" : 1' '$OUT/kinds.json' && grep -q '\"CompileError\" : 1' '$OUT/kinds.json'"
+  CHECK="the cases with swift test: Killed 3, Crash 3, Timeout 1, CompileError 1, RunnerError 1 (the exit(1) case) (as on macOS)"
+  check bash -c "grep -q '\"Crash\" : 3' '$OUT/kinds.json' && grep -q '\"Killed\" : 3' '$OUT/kinds.json' && grep -q '\"Timeout\" : 1' '$OUT/kinds.json' && grep -q '\"CompileError\" : 1' '$OUT/kinds.json' && grep -q '\"RunnerError\" : 1' '$OUT/kinds.json' && grep -q 'swift test exited with status 1 and no test failures were recorded; it printed last' '$OUT/kinds.json'"
+  echo "    $(tr -d '\n ' <"$OUT/kinds.json" | grep -o '"counts":{[^}]*}')"
+  grep -o '"detail" : "[^"]*exited with status[^"]*' "$OUT/kinds.json" | sed 's/^/    /' | cut -c1-300
 fi
 
 if [[ -z "${LINUX:-}" ]]; then
@@ -205,7 +251,7 @@ sys.exit(0 if a == b and shared["processes"] >= 1 and shared["directProcesses"] 
 PY
 (cd "$OUT/kinds" && "$BIN" run --package . --runner swiftpm --shared-process --work-dir "$OUT/work-kinds-shared" --enable-operator arithmetic \
   --enable-operator compound-assignment --timeout-constant 15 --reporter json --json-output "$OUT/kinds-shared.json" \
-  Sources/LogicKit/Edge.swift >"$OUT/kinds-shared.log" 2>&1)
+  Sources/LogicKit/Edge.swift Sources/LogicKit/Exit.swift >"$OUT/kinds-shared.log" 2>&1)
 CHECK="the cases of step 2 in shared processes: the same verdicts (crashes, timeout, compile error, kills), no test process left"
 check bash -c "/usr/bin/python3 -c 'import json,sys; a,b=({r[\"mutant\"][\"key\"]: r[\"status\"] for r in json.load(open(p))[\"results\"]} for p in sys.argv[1:3]); sys.exit(0 if a == b else 1)' '$OUT/kinds.json' '$OUT/kinds-shared.json'"
 left="$(running "$OUT/work-kinds-shared/DerivedData/")"

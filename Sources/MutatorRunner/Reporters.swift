@@ -8,7 +8,7 @@ public struct JSONReport: Encodable {
     public init(report: RunReport) { self.report = report }
 
     enum CodingKeys: String, CodingKey {
-        case version, keyVersion, tool, startedAt, finishedAt, commit, scope, score, reachedScore, scoreInterval, scoreChange, unevaluatedCount, counts, fileScores, declarations, declarationsIncomplete, root, files, skippedFiles,
+        case version, keyVersion, inlinableBodies, tool, startedAt, finishedAt, commit, scope, score, reachedScore, scoreInterval, scoreChange, unevaluatedCount, counts, fileScores, declarations, declarationsIncomplete, root, files, skippedFiles,
              excluded, baseline, durations, testSelection, acceptance, interrupted, timeLimitReached, gateDecidedEarly, gateDecision, settings, reproduction, sampling, shard, mergedShards, pendingKeys, resumedCount, reuse,
              results, ignored, ignoredByReason, warnings
     }
@@ -17,6 +17,9 @@ public struct JSONReport: Encodable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(report.version, forKey: .version)
         try c.encode(MutantKeyScheme.version, forKey: .keyVersion)
+        // The bodies of @inlinable declarations were mutated: a report without this field left them out, so it does
+        // not know their mutants (`Gate.earlierLeftOutInlinableBodies`)
+        try c.encodeIfPresent(report.inlinableBodies == true ? true : nil, forKey: .inlinableBodies)
         try c.encode(report.tool, forKey: .tool)
         try c.encode(report.startedAt, forKey: .startedAt)
         try c.encode(report.finishedAt, forKey: .finishedAt)
@@ -352,6 +355,7 @@ public enum TextReport {
         }
         let countText = order.compactMap { key in counts[key].map { "\(key) \($0)" } }.joined(separator: ", ")
         out.append("  " + (countText.isEmpty ? "(no mutants)" : countText))
+        if let note = report.noMutantsNote { out.append("  " + note) }
         if let score = report.score {
             out.append(String(format: "  mutation score: %.1f%% (detected / (detected + survived + not reached))", score * 100))
         }
@@ -676,7 +680,7 @@ public enum GitHubReport {
             let parts = counts.filter { $0.1 > 0 }.map { "\($0.1) \($0.0)" }.joined(separator: ", ")
             let unjudged = counts[3].1 > 0 ? " (see the text or JSON report)" : ""
             lines.append("::notice title=\(property(ToolInfo.name))::" + data(report.results.isEmpty
-                ? "No mutants were run."
+                ? report.noMutantsNote ?? "No mutants were run."
                 : "No undetected mutants: \(parts)\(unjudged)."))
         }
         if report.interrupted {
@@ -763,6 +767,10 @@ public enum MarkdownReport {
         }
         if let shards = report.mergedShards {
             out.append("> **Merged** from \(shards) shards (`run --shard`). The times add up those of the shards.")
+            out.append("")
+        }
+        if let note = report.noMutantsNote {
+            out.append("> **No mutants**: " + note)
             out.append("")
         }
         if let note = report.notRunNote {
@@ -873,7 +881,7 @@ public enum CommentReport {
         let counts = report.counts
         let undetected = (counts["Survived"] ?? 0) + (counts["NotReached"] ?? 0)
         let detected = report.results.filter { $0.status.isDetected }.count
-        var summary = report.results.isEmpty ? "No mutants were run (scope: \(report.scope))." :
+        var summary = report.results.isEmpty ? report.noMutantsNote.map { "\($0.dropLast()) (scope: \(report.scope))." } ?? "No mutants were run (scope: \(report.scope))." :
             "**\(ReportText.percent(report.score))** of \(report.results.count) mutants detected (scope: \(report.scope)): \(detected) detected, \(counts["Survived"] ?? 0) survived, \(counts["NotReached"] ?? 0) not reached"
         if let accepted = counts["Accepted"], accepted > 0 { summary += ", \(accepted) accepted" }
         if report.unevaluatedCount > 0 { summary += ", \(report.unevaluatedCount) not evaluated" }
@@ -1211,6 +1219,16 @@ public struct Gate: Sendable {
     /// passed over: when nothing else fails, the gate cannot be confirmed (exit code 7).
     public var undeterminedFiles: Set<String> = []
     public var undeterminedReason: String?
+    /// The earlier report was made by a version that left the bodies of `@inlinable` declarations out: it does not
+    /// know their mutants, so their undetected ones are not counted as new.
+    public var earlierLeftOutInlinableBodies = false
+
+    /// Whether an undetected mutant of this run is unknown to the earlier report because that version did not make
+    /// it: in the body of an `@inlinable` declaration, in a file that the earlier run examined. (A file that it did
+    /// not examine goes by the rules of `earlierFiles`: a new file's gaps are new.)
+    func unknownToEarlier(_ mutant: Mutant) -> Bool {
+        earlierLeftOutInlinableBodies && mutant.inlinable == true && (earlierFiles?.contains(mutant.file) ?? true)
+    }
 
     /// Undetected mutants that are not counted as new because the earlier run left their file out.
     public func outsideEarlierFiles(_ report: RunReport) -> [MutantResult] {
@@ -1251,7 +1269,7 @@ public struct Gate: Sendable {
             return "fails: --fail-on-survived, \(first.mutant.file):\(first.mutant.start.line) \(first.mutant.operator.rawValue) is \(first.status.rawValue)"
         }
         if let earlier = earlierUndetected,
-           let new = undetected.first(where: { !earlier.contains($0.mutant.key) && (earlierFiles?.contains($0.mutant.file) ?? true) }) {
+           let new = undetected.first(where: { !earlier.contains($0.mutant.key) && !unknownToEarlier($0.mutant) && (earlierFiles?.contains($0.mutant.file) ?? true) }) {
             return "fails: --baseline-report, \(new.mutant.file):\(new.mutant.start.line) \(new.mutant.operator.rawValue) is \(new.status.rawValue) and was not undetected in the earlier report"
         }
         guard let failUnder else { return nil }
@@ -1280,7 +1298,7 @@ public struct Gate: Sendable {
                                     message: String(format: "--fail-under: the mutation score is %.1f%%, below %.1f%%", score * 100, failUnder)))
         }
         if let earlier = earlierUndetected {
-            let new = undetected.filter { !earlier.contains($0.mutant.key) }
+            let new = undetected.filter { !earlier.contains($0.mutant.key) && !unknownToEarlier($0.mutant) }
                 .filter { result in
                     guard let earlierFiles, !earlierFiles.contains(result.mutant.file) else { return true }
                     return !filesLeftOutThen.contains(result.mutant.file) && !undeterminedFiles.contains(result.mutant.file)
@@ -1323,6 +1341,9 @@ public struct Gate: Sendable {
         public var files: Set<String>?
         /// The commit the earlier run was made at, if the report says.
         public var commit: String?
+        /// The report was made by a version that left the bodies of `@inlinable` declarations out (it has no
+        /// `inlinableBodies` field).
+        public var leftOutInlinableBodies = false
     }
 
     public static func earlierReport(_ data: Data) throws -> EarlierReport {
@@ -1347,6 +1368,7 @@ public struct Gate: Sendable {
         }
         earlier.files = (json["files"] as? [String]).map(Set.init)
         earlier.commit = (json["commit"] as? [String: Any])?["sha"] as? String
+        earlier.leftOutInlinableBodies = json["inlinableBodies"] as? Bool != true
         for result in results {
             guard let status = result["status"] as? String, let mutant = result["mutant"] as? [String: Any], let key = mutant["key"] as? String else { continue }
             if status == MutantStatus.survived.rawValue || status == MutantStatus.notReached.rawValue || status == MutantStatus.accepted.rawValue {

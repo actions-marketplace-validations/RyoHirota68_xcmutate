@@ -259,4 +259,102 @@ struct SwiftPMLinuxLinesTests {
         """)
         #expect(reach.tests[3] == ["SubtotalTests/testA"])
     }
+
+    /// The layouts of the test products after `swift build --build-tests`, by toolchain and build system: the
+    /// `.xctestrun` names the test targets, and without test products the error says where it looked.
+    @Test func testProductsOfEachLayout() throws {
+        let fm = FileManager.default
+        func scratch(_ files: [String]) throws -> URL {
+            let root = fm.temporaryDirectory.appendingPathComponent("xcmutate-products-\(UUID().uuidString)")
+            for file in files {
+                let url = root.appendingPathComponent(file)
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data().write(to: url)
+            }
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            return root
+        }
+        func targets(_ files: [String]) throws -> [String]? {
+            let root = try scratch(files)
+            defer { try? fm.removeItem(at: root) }
+            return Xcode.writeSwiftPMXctestrun(scratchPath: root).map { TestSelector.testTargets(xctestrun: $0).map(\.name) }
+        }
+        // macOS: bundles in out/Products/Debug
+        #expect(try targets(["out/Products/Debug/LogicKitTests.xctest/Contents/Info.plist", "out/Products/Debug/LogicKit.o"]) == ["LogicKitTests"])
+        // Linux, Swift 6.3 with the native build system: one executable for all test targets
+        #expect(try targets(["x86_64-unknown-linux-gnu/debug/LogicKitPackageTests.xctest"]) == ["LogicKitPackageTests"])
+        // Linux, Swift 6.4: a library and its runner per test target, in a directory named after the platform
+        #expect(try targets(["out/Products/Debug-linux-x86_64/DequeTests.so", "out/Products/Debug-linux-x86_64/DequeTests-test-runner",
+                             "out/Products/Debug-linux-x86_64/HeapTests.so", "out/Products/Debug-linux-x86_64/HeapTests-test-runner",
+                             "out/Products/Debug-linux-x86_64/DequeModule.so"]) == ["DequeTests", "HeapTests"])
+        // A runner without its library is not a test product
+        #expect(try targets(["out/Products/Debug-linux-x86_64/Tool-test-runner"]) == nil)
+
+        let root = try scratch(["out/Products/Debug-linux-x86_64/DequeModule.so"])
+        defer { try? fm.removeItem(at: root) }
+        let message = Xcode.missingSwiftPMTestProducts(scratchPath: root)
+        #expect(message.contains(root.appendingPathComponent("out/Products/Debug-linux-x86_64").path + " (DequeModule.so)"))
+        #expect(!message.contains("Build/Products"))
+    }
+}
+
+@Suite("--runner swiftpm: a nonzero exit without a failed test")
+struct SwiftPMUnjudgedExitTests {
+    /// The end of a run in which a library ended the Swift Testing process with exit(1) (a mutant that made an argument
+    /// parser refuse a test's own command type), as `swift test` wrote it.
+    static let log = """
+    ◇ Test makeNames_interpolations() started.
+    ◇ Test case passing 1 argument tcData → empty elements to isDefaultValue(tcData:) started.
+    ✔ Test usageCustomization_helpMessage() passed after 0.001 seconds.
+
+
+    ----------------------------------------------------------------------
+    Validation failed for `M`:
+
+    - Multiple (2) `Option` or `Flag` arguments are named "--".
+    ----------------------------------------------------------------------
+
+
+    Note: Some test targets reported failures:
+    - ArgumentParserUnitTests (Swift Testing)
+    """
+
+    @Test func theLastOutputIsTheLastBlockBesidesTestLines() {
+        #expect(SwiftPMResults.lastOutput(Self.log) == "Validation failed for `M`: - Multiple (2) `Option` or `Flag` arguments are named \"--\".")
+        #expect(SwiftPMResults.lastOutput("◇ Test a() started.\n✔ Test a() passed after 0.001 seconds.\n") == nil)
+        // Standard output before the test lines of standard error (Linux): the last block besides test lines
+        #expect(SwiftPMResults.lastOutput("◇ Test a() started.\nInvalid name 'name': it must not start with a dash\n◇ Test b() started.\n✔ Test b() passed after 0.001 seconds.\n") == "Invalid name 'name': it must not start with a dash")
+        #expect(SwiftPMResults.lastOutput("no test line at all\n") == "no test line at all")
+        let long = "◇ Test a() started.\n" + String(repeating: "x", count: 400)
+        #expect(SwiftPMResults.lastOutput(long)?.count == 300)
+    }
+
+    static func observation(driver: String?, summary: TestSummary? = nil) -> MutantObservation {
+        var o = MutantObservation(key: "k", id: 15, attempt: 2, exitStatus: 1, timedOut: false, summary: summary, activated: true,
+                                  runnerErrorPattern: nil, durationSeconds: 2.5, timeoutSeconds: 49)
+        o.driver = driver
+        o.lastOutput = SwiftPMResults.lastOutput(Self.log)
+        o.logPath = "/work/logs/mutant-15-run2.log"
+        return o
+    }
+
+    /// No test is known to have failed: no verdict, and the detail names the driver, what the process printed last
+    /// and the log.
+    @Test func theDetailNamesTheDriverTheLastOutputAndTheLog() {
+        let result = Judgement.classify(Self.observation(driver: "swift test"), baseline: BaselineEvidence(testCount: 244, passedTests: 244, skippedTests: 0))
+        #expect(result.status == .runnerError)
+        #expect(result.killedBy.isEmpty)
+        #expect(result.detail == "swift test exited with status 1 and no test failures were recorded; it printed last: \"Validation failed for `M`: - Multiple (2) `Option` or `Flag` arguments are named \"--\".\"; log: /work/logs/mutant-15-run2.log")
+        // The XCTest file was read and every test in it passed: the same
+        let passed = TestSummary(result: "Passed", totalTestCount: 30, passedTests: 30, failedTests: 0, skippedTests: 0, expectedFailures: 0, failures: [])
+        #expect(Judgement.classify(Self.observation(driver: "swift test", summary: passed), baseline: nil).detail?.hasPrefix("swift test exited with status 1 and no test failures were recorded; it printed last:") == true)
+        // xcodebuild keeps its name
+        #expect(Judgement.classify(Self.observation(driver: nil), baseline: nil).detail?.hasPrefix("xcodebuild exited with status 1") == true)
+        // A failed test is evidence: Killed, and nothing about the last output
+        let failed = TestSummary(result: "Failed", totalTestCount: 244, passedTests: 243, failedTests: 1, skippedTests: 0, expectedFailures: 0,
+                                 failures: [TestSummary.Failure(test: "S/t()", message: "Expectation failed")])
+        let killed = Judgement.classify(Self.observation(driver: "swift test", summary: failed), baseline: BaselineEvidence(testCount: 244, passedTests: 244, skippedTests: 0))
+        #expect(killed.status == .killed)
+        #expect(killed.detail?.contains("printed last") == false)
+    }
 }

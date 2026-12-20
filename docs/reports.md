@@ -73,6 +73,16 @@ Below its table, the `comment` report repeats the first three rows (in the same 
 
 The commands are for a POSIX shell: a word with characters other than letters, digits and `_-./:=@%+,` is put in single quotes. Keys hold `(`, `:` and `<top>`, and a path may hold spaces. A code block's fence is longer than any run of backticks in it. A simulator that the run named by its UDID (the action passes `id=<UDID>`) is replaced by `id=<UDID of your simulator>`, with a line that says so. A report without `reproduction` (from an earlier version, or merged from shards started with different arguments) gets a sentence that names the arguments `run` still needs instead of a command.
 
+### A run that evaluated no mutation
+
+When a run ends normally with no mutant, the text, Markdown, comment and GitHub reports say so in one sentence, so that "0 mutants" with nothing survived is not taken for a pass:
+
+- Every candidate in the selection was ignored: the count, the three most frequent reasons with their counts, the command `xcmutate list --show-ignored <files>` that lists each candidate with its reason (with the run's `--root`, `--config` and operator options, and the first three files), and the advice to choose a broader scope. With `--since` the command lists the whole files; add the run's `--since` to keep to the changed lines.
+- Files that could not be mutated (a parse error, for example) are named with their reason; nothing is said about what they hold. Example, a file of generic collection code: `No mutation was evaluated: all 134 candidates in the selected files were ignored (inlinable-body 90, arid-call 31, implicit-return 12, …).`
+- `--since` selected no Swift file, or the changed lines hold no place to mutate: a sentence of its own for each, without the reasons.
+
+A run that was cut short before its first mutant says that it was interrupted, not this. One shard of a `--shard` run can be empty while the selection is not, and does not say it either.
+
 ### Declarations with survivors
 
 The `text`, `markdown` and `json` reports also sum up the results per declaration (function, initializer, accessor, subscript, property): every declaration with at least one Survived mutant, in two kinds.
@@ -278,7 +288,7 @@ Without a gate option, `run` exits with 0 when it completes, whether mutants sur
 
 - Pass a JSON report produced on the main branch by a run of whole files. A report made with `--since` or `--only` is refused (exit code 64), because it knows nothing about any other mutant.
 - A report of a sample (`--max-mutants`), or of a run that `--time-limit` cut short, is accepted, because it lists what it did not examine.
-- Not counted as new: mutants in files that existed at the earlier report's commit and that the earlier run did not mutate (a warning says how many), and mutants whose state the earlier report does not know (not run because that run was interrupted, RunnerError, NotActivated; stderr says how many).
+- Not counted as new: mutants in files that existed at the earlier report's commit and that the earlier run did not mutate (a warning says how many), and mutants whose state the earlier report does not know (not run because that run was interrupted, RunnerError, NotActivated; stderr says how many). Also the undetected mutants in the bodies of `@inlinable` declarations (`"inlinable": true` on the mutant), in files that the earlier run examined, when the earlier report has no `"inlinableBodies": true`: versions before it left those bodies out, so their report does not know these mutants (a warning says so). Make the earlier report again with the new version for the stricter gate.
 - Counted as new: the gaps of a file that did not exist then, or that git cannot show to have existed (no commit in the report, another repository). The gaps of a renamed file are new too, since a key holds the path.
 - A file that is not a JSON report of this tool, or whose stable keys follow another scheme than the tool's (`keyVersion`), is refused with exit code 64.
 - A mutant that the earlier sample left out keeps its key only while its code is unchanged. Once the code changes, it is a new mutant and counts.
