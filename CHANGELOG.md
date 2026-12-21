@@ -6,6 +6,26 @@ Notable changes to xcmutate. The format follows [Keep a Changelog](https://keepa
 
 ## [Unreleased]
 
+### Added
+
+- Two new operators, off by default: `bitwise` (`&` ↔ `|`, `<<` ↔ `>>`, `&<<` ↔ `&>>`, and `~x` → `x`) and `bitwise-assignment` (`&=` ↔ `|=`, `<<=` ↔ `>>=`, `&<<=` ↔ `&>>=`). Replacements by `^` and of the overflow operators `&+`, `&-`, `&*` are not made: on the code measured they were mostly equivalent ([operators.md](docs/operators.md#bit-operations)).
+- A report in GitLab's Code Quality format, `--report codequality:<path>`, for `artifacts:reports:codequality`: GitLab lists the undetected mutants (Survived as `major`, NotReached as `minor`) in the merge request's widget on every tier, and tells new ones from resolved ones by a fingerprint taken from the stable key. The findings are those of the `sarif` report, with its messages and its paths from the top of the repository (`CI_PROJECT_DIR`). The format cannot say that a run was cut short, so the tool warns when it writes the report of such a run. `examples/ci.sh` writes it, and the GitLab example hands it to GitLab ([ci.md](docs/ci.md#gitlab-ci)).
+
+### Added
+
+- Each release archive gets a build provenance attestation from the `Release` workflow (`actions/attest`), starting with the release after 0.21.0. `gh attestation verify <archive> --repo RyoHirota68/xcmutate --source-ref refs/tags/v<version>` shows that an archive was built by that workflow in its run on the tag, which a `.sha256` file beside it cannot show. Only the job that attests can sign, not the one that builds. The workflow checks every attestation that way before it publishes, and checks that a changed archive is refused ([install.md](docs/install.md#where-an-archive-was-built)).
+
+### Changed
+
+- After a run without mutants that does not pass, the files and directories that appeared in the work copy since the baseline are removed before the next try, and the `stateLeak` warning names them. A test that crashed before removing a file it wrote there no longer makes every later run without mutants fail and the destination be dropped, with the remaining mutants RunnerError. Only new paths in the work copy are removed, and only with one worker; with several workers the `workerDropped` warning names them ([usage.md](docs/usage.md#failures-caused-by-state-left-behind)).
+- The regression fixtures (`scripts/verify-regressions.sh`) run on GitHub Actions for every pull request, one job per fixture with one build of the tool, and the job `regressions` is a required check of `main`. A pull request that changes only files that cannot change a verdict (documentation, examples, the unit tests, the action) skips them. The script fails when it is given a fixture that it has no runs for.
+- On macOS, `--runner swiftpm` runs the XCTest tests in one process and reads the result of each test from XCTest's own lines, read strictly, instead of starting a process for every test with `--parallel`. On a 3-core GitHub runner, 1,066 of SwiftFormat's tests took 30 s instead of 416 s. A mutant whose run's lines do not tell what ran, for example because a test printed lines like XCTest's own or called `exit`, gets RunnerError with the reason. When the run without mutants cannot be read, or an XCTest test fails in it only in one process, that run and all later runs use `--parallel` as before, and the run says so. `--select-tests reach` and `--test-arg --parallel` keep `--parallel`; on Linux, where `--parallel` was faster, nothing changes ([usage.md](docs/usage.md#running-the-tests-with-swift-test)).
+
+### Fixed
+
+- `docs/reports.md` said that RunnerError and NotActivated mutants appear as `Ignored` in the `stryker` and `html` reports. They appear as `RuntimeError`, as they always have. The page now also says that the `stryker` report validates against mutation-testing-report-schema 3.9.0.
+- On macOS, a test process that the tool starts itself (`--shared-process`, the default `auto` when it chooses shared processes, and the new process that confirms a survivor) got the tool's whole environment, while `xcodebuild` gives a test only a few variables of its caller. A test that behaves differently by such a variable could pass there and fail under `xcodebuild`: a test that skips itself when `CI` is set was skipped on CI, and a mutant that it detects was reported as Survived ([#141](https://github.com/RyoHirota68/xcmutate/issues/141)). The process now gets what it gets under `xcodebuild`: a few variables of the user (`HOME`, `PATH`, `USER` and the like; for a host app those of the user's session), then the variables of the `.xctestrun` file, then `TEST_RUNNER_<name>` as `<name>`. On a simulator the process now gets the `TEST_RUNNER_` variables too ([how-it-works.md](docs/how-it-works.md#several-mutants-in-one-process---shared-process)).
+
 ## [0.21.0] - 2026-12-21
 
 ### Changed

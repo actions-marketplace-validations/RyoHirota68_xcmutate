@@ -83,6 +83,16 @@ scripts/verify-fixture-units.sh <SIMULATOR-UDID> [--shared-process]  # two test-
 
 It runs every mutant with `xcmutate run` and compares each result with `expected.json`, together with the number of builds, the excluded files and the kinds of warnings. Every expectation must match, and no result may lack an expectation (the units script checks the `unitsExpected` fields). The scripts pass `--shared-process off` unless their arguments name a `--shared-process` option (or `--launch-directly`), so that their expectations stay those of one process per mutant. After a run with `--shared-process`, compare its report with that of one process per mutant using `scripts/compare-reports.py`: every verdict must be the same. You provide the simulator; `run` boots it if it is shut down and shuts it down again at the end. Booting it first (`xcrun simctl boot <UDID>`) keeps it running between runs. Everything it produces stays under `.build/`.
 
+A simulator of its own keeps a check away from simulators that other work uses. `scripts/temp-simulator.sh` makes one and removes it again:
+
+```bash
+udid="$(scripts/temp-simulator.sh create)"   # newest iOS runtime, an iPhone, booted, the fixture app's permissions granted
+scripts/verify-fixture.sh "$udid" --select-tests reach --shared-process
+scripts/temp-simulator.sh delete "$udid"
+```
+
+Its simulators are named `xcmutate-tmp-<label>-<random>` (the label defaults to the checkout's directory), and `delete` refuses any other simulator. `scripts/temp-simulator.sh list` shows them; `scripts/temp-simulator.sh delete-mine` deletes those that the checkout created and left behind (not while a check of the checkout still runs on one).
+
 Smaller steps, useful while working:
 
 ```bash
@@ -120,8 +130,11 @@ On a copy of `Fixtures/LogicKit` (and of `Fixtures/SampleApp` when a simulator i
 ## Regressions found by reviews
 
 ```bash
-scripts/verify-regressions.sh            # about 10 minutes; macOS only, no simulator
+scripts/verify-regressions.sh StateLeak  # one fixture, while you work on it; macOS only, no simulator
+scripts/verify-regressions.sh            # all of them: an hour or more on a busy Mac
 ```
+
+CI runs them for every pull request (`.github/workflows/regressions.yml`): the tool is built once, then one job per directory of `Fixtures/Regression` runs it, and the job `regressions` passes only when all of them passed; it is a required check of `main`. A pull request that changes only files that cannot change a verdict (`docs/`, `examples/`, `Tests/`, the action, other workflows, Markdown at the top) skips the runs and passes: `scripts/regression-scope.py` decides, and anything it does not list runs them. Pushes to `main` always run them. A new fixture gets its job by itself; its runs go into `scripts/verify-regressions.sh`, which fails for a fixture that has none.
 
 `Fixtures/Regression` holds small Swift packages that reproduce wrong results found by reviews and adversarial tests of the tool ([docs/verification.md](docs/verification.md#reproductions-of-the-wrong-results-that-were-found)): a file that one mutant's run leaves behind (`StateLeak`), a singleton that a mutant no longer empties and workers that collide on one Mac (`SharedState`), code that was dropped from the run or stopped it (`Shapes`), a mutant that only a test of another suite detects (`StateAcrossSuites`), and a suite that passes only after another suite has run (`DependentSuites`). Each has an `expected.json`; the script runs them with one process per mutant, with `--shared-process` and with `--workers`, and compares. `--confirm-kills none` shows the wrong results again.
 
@@ -183,7 +196,7 @@ It fetches public packages at fixed commits into `.build/campaign` (nothing of t
 | Change | Run |
 |--------|-----|
 | Documentation only | Check that relative links and anchors resolve |
-| `Sources/`, `Tests/`, `scripts/` | `swift test`, the full fixture check and `scripts/verify-regressions.sh` |
+| `Sources/`, `Tests/`, `scripts/` | `swift test` and the full fixture check. CI runs `scripts/verify-regressions.sh` (the check `regressions`); run the fixtures you work on locally |
 | Operators, embedding (what is mutated and how it is written) | Also `scripts/verify-generated-programs.sh` and `scripts/verify-public-corpus.sh` |
 | Verdicts, the journal, the stable key, gates | Also `scripts/self-mutation.sh` on the files you changed |
 | Operators, embedding, verdicts, test selection | Also `scripts/verify-muter-fixtures.sh`, and say in the pull request what changed in its summary |

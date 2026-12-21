@@ -29,7 +29,7 @@ A mutation testing tool can report *Survived* for a mutant that was never really
 
 [usage.md](usage.md#failures-caused-by-state-left-behind) describes the levels for each mode of running, and [usage.md](usage.md#selecting-tests) the test selection.
 
-Whether tests passed or failed is taken from the exit code of `xcodebuild`, the result bundle and the activation record. It is not read from log text. The log is read only to decide when to stop a run early and which test was running then ([reports.md](reports.md#how-a-verdict-is-reached)).
+Whether tests passed or failed is taken from the exit code of `xcodebuild`, the result bundle and the activation record. It is not read from log text. The log is read only to decide when to stop a run early and which test was running then ([reports.md](reports.md#how-a-verdict-is-reached)). With `--runner swiftpm` there is no result bundle: Swift Testing's results come from SwiftPM's result file, and XCTest's on Linux from SwiftPM's result file of `--parallel`, on macOS from XCTest's own lines in the log of its one process, read strictly; a mutant's run whose lines do not tell what ran gets no verdict ([usage.md](usage.md#running-the-tests-with-swift-test)).
 
 ## A fixture app with an expected result for every mutant
 
@@ -70,6 +70,7 @@ Reviews and adversarial tests of the tool found wrong results of the following k
 | Kind of problem | What went wrong before the fix | Reproduction |
 |---|---|---|
 | State left behind by a failing run | A file that one mutant's run left behind failed the next mutant's tests, which was reported as Killed | `StateLeak`, `LeftoverElsewhere` |
+| A file that a crashed test left in the work copy | Every run without mutants after it failed, the destination was dropped and the remaining mutants were RunnerError | `WorkCopyLeftover` |
 | State left inside a shared process | A singleton that one mutant no longer emptied failed the next mutant's tests | `SharedState` |
 | Workers on one Mac | Two test processes that ran side by side failed each other | `SharedState` with `--workers` |
 | Narrowed tests miss the detecting test | A mutant passed the suites that run its code, while a test of another suite would have failed on state left in the process: a false Survived | `StateAcrossSuites` |

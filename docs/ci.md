@@ -352,7 +352,7 @@ The script takes its settings from the environment: `SCHEME`, `WORKSPACE` or `PR
 | Install | The release archive (`XCMUTATE_VERSION`), or Homebrew in `ci_post_clone.sh` | The release archive | The release archive |
 | Base of `--since` | `CI_PULL_REQUEST_TARGET_COMMIT`, or the branch `CI_PULL_REQUEST_TARGET_BRANCH` fetched | `BITRISEIO_GIT_BRANCH_DEST`, fetched | `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, fetched; `GIT_DEPTH: "0"` |
 | Exit code | Fails the action | Fails the build; the later steps marked `is_always_run` still run | Fails the job; `allow_failure: exit_codes: [7]` lets "not everything examined" pass |
-| Reports | In the build log only: files that a script writes are not kept | `$BITRISE_DEPLOY_DIR/mutation-report`, uploaded by Deploy to Bitrise.io | `artifacts: paths: [mutation-report/]`, `when: always`, linked from the merge request (`expose_as`) |
+| Reports | In the build log only: files that a script writes are not kept | `$BITRISE_DEPLOY_DIR/mutation-report`, uploaded by Deploy to Bitrise.io | `artifacts: paths: [mutation-report/]`, `when: always`, linked from the merge request (`expose_as`); the undetected mutants in the merge request's widget (`artifacts: reports: codequality`) |
 | Comment | GitHub: `COMMENT_TOKEN`, a secret environment variable | GitHub: `COMMENT_TOKEN`, a secret | A project access token with the `api` scope in `COMMENT_TOKEN` (the job token cannot write notes) |
 
 The exit codes are those of the tool ([below](#exit-codes)). `examples/ci.sh` uses `--fail-on-survived`, so a mutant on a changed line that the tests do not detect (Survived or NotReached) fails the job with 3. For gaps that the main branch does not already have, keep the JSON report of a nightly run of whole files and pass `--baseline-report` in `GATE` ([below](#no-new-gaps-a-baseline-report)).
@@ -388,6 +388,7 @@ The example is a job for merge request pipelines (`rules: - if: $CI_PIPELINE_SOU
 - **Base.** `GIT_DEPTH: "0"` gives the whole history (new projects clone 20 commits deep by default), and the script fetches `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`. In a merged results pipeline, `HEAD` is the merge, and its merge base with the target branch is the commit of the target branch that it merged, so the run still takes the lines of the merge request.
 - **Exit code.** It fails the job. `allow_failure: exit_codes: [7]` makes 7 ("not everything could be examined", which says nothing about the tests) a warning. Remove it to fail the job then too. `timeout: 1h` must be longer than `TIME_LIMIT`.
 - **Reports.** `artifacts: when: always` keeps `mutation-report/` when the job fails, and `expose_as` links it from the merge request.
+- **Code Quality.** `artifacts: reports: codequality` hands `mutation-codequality.json` ([reports.md](reports.md#report-formats)) to GitLab, which lists the undetected mutants in the merge request's widget, on every tier; Premium adds them to the pipeline's page, and Ultimate shows them in the diff. GitLab compares the findings with the latest report of the target branch, by fingerprint (a hash of the stable key), and lists the new ones and the resolved ones. The example job runs only for merge requests, so the target branch has no such report and every finding counts as new. Do not publish a Code Quality report from the target branch as well: the merge request's run takes only its changed lines (`--since`), so GitLab would list every finding of the target branch outside those lines as resolved. For the same reason, a run that was cut short lists the mutants it did not examine as resolved; the format cannot say so, and the tool warns when it writes the report of such a run.
 - **Comment.** `after_script` runs `post-comment.py`, which posts a note through `CI_API_V4_URL` with the header `PRIVATE-TOKEN`. The job token (`CI_JOB_TOKEN`) may only read notes. Add a project access token with the `api` scope as a masked CI/CD variable `COMMENT_TOKEN`. The note links the job (`CI_JOB_URL`).
 
 ### Exit codes
@@ -578,10 +579,12 @@ Read the "Show toolchain" step of a run. If a later image has a Swift older than
 
 ### What is not in CI
 
-`scripts/verify-fixture.sh <UDID>` runs all fixture expectations on an iOS simulator; `scripts/verify-muter-fixtures.sh` runs Muter's sample projects; `scripts/verify-regressions.sh`, `scripts/verify-action.sh` and `scripts/make-release.sh` run on macOS without a simulator. None of them is a workflow, on purpose:
+`scripts/verify-fixture.sh <UDID>` runs all fixture expectations on an iOS simulator; `scripts/verify-muter-fixtures.sh` runs Muter's sample projects; `scripts/verify-action.sh` and `scripts/make-release.sh` run on macOS without a simulator. None of them is a workflow, on purpose:
 
 - the first two need a simulator runtime, XcodeGen and, for the second, a network fetch, none of which has been tried on a hosted runner;
 - together they take the better part of an hour of macOS minutes per run;
 - several expectations depend on timing (timeouts, crashes), which is likely to behave differently on a loaded shared runner, and an unverified workflow that fails for such reasons would teach people to ignore it.
 
-They are run by hand before changes to `Sources/`, `scripts/`, `action/` or `Fixtures/` are merged; [CONTRIBUTING.md](../CONTRIBUTING.md) says when. Turning the macOS-only ones into a workflow is reasonable once someone has run them on a hosted runner and seen stable results.
+They are run by hand before changes to `Sources/`, `scripts/`, `action/` or `Fixtures/` are merged; [CONTRIBUTING.md](../CONTRIBUTING.md) says when. Turning the other macOS-only ones into a workflow is reasonable once someone has run them on a hosted runner and seen stable results, as was done for the regressions.
+
+`scripts/verify-regressions.sh` is the exception: `.github/workflows/regressions.yml` runs it for every pull request and push to `main`: the tool is built once, then one job per fixture runs it, and its job `regressions` is a required check of `main`. A pull request that changes only documentation, examples, the unit tests, the action or other workflows skips the runs and passes (`scripts/regression-scope.py`). On 2026-12-21 the 53 runs of the 11 fixtures gave the expected verdicts on `macos-latest` (Xcode 26.6) as they did on a Mac with Xcode 27.2; each job took 5 to 14 minutes.
