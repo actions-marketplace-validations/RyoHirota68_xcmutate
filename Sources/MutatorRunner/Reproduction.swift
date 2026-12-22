@@ -160,7 +160,9 @@ enum ReproductionText {
             return "Not reached: the run without mutants ran \(selection(report.testSelection)), and none of them executed this code."
         }
         guard let tests = result.coveredBy, !tests.isEmpty else {
-            let how = report.testSelection?.mode == "reach" ? "" : " (`--select-tests reach` records it)"
+            let how = report.testSelection?.mode == "reach" ? ""
+                : report.testSelection?.reachUnavailable == true ? " (`--select-tests reach`, which records it, is not available on Linux)"
+                : " (`--select-tests reach` records it)"
             return "Which tests execute this code was not recorded in this run\(markdown ? how : how.replacingOccurrences(of: "`", with: ""))."
         }
         let names = tests.prefix(limit).map { markdown ? "`\($0)`" : $0 }.joined(separator: ", ")
@@ -176,7 +178,7 @@ enum ReproductionText {
         case let .some(directory): place = "From the directory `\(directory)` of a checkout"
         case .none: place = "From the directory the run was started in, in a checkout"
         }
-        let commit = report.commit.map { " of the tested commit `\($0.sha.prefix(10))`\($0.dirty ? " (the run also had uncommitted changes)" : "")" } ?? " of the tested code"
+        let commit = report.commit.map { " of the tested commit `\($0.sha.prefix(10))`\($0.dirty ? " (the run also had uncommitted changes)" : $0.configChanged == true ? " (the run also read a config file with uncommitted changes, which the commit does not have)" : "")" } ?? " of the tested code"
         return "\(place)\(commit). A `pull_request` workflow tests GitHub's merge of the branch into its base; on the branch itself a key still matches while the code of its declaration is the same."
     }
 }

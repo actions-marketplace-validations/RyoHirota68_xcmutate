@@ -486,6 +486,10 @@ public struct RunReport: Codable, Sendable {
     /// Files excluded from the targets (default exclusions and the config's `exclude`). `counts` is the number per reason;
     /// `files` lists those other than test files (with `--since`, only those in the diff).
     public var excluded = Excluded()
+    /// The mutated files that lie in the sources of a macro target of a Swift package, with the target's name
+    /// (`MacroTargets`). Their mutants take effect only in tests that run the macro implementation in the test process
+    /// (macro-expansion tests), not in the compiler's expansions of the code under test. Absent when there is none.
+    public var macroTargetFiles: [String: String]?
 
     public struct Tool: Codable, Sendable {
         public var name = ToolInfo.name
@@ -495,6 +499,15 @@ public struct RunReport: Codable, Sendable {
     public struct Commit: Codable, Sendable {
         public var sha: String
         public var dirty: Bool
+        /// True when the config file that the run read (or another config file at the root) had uncommitted changes,
+        /// which `dirty` does not count: a checkout of the commit does not have the options the run read.
+        public var configChanged: Bool?
+
+        public init(sha: String, dirty: Bool, configChanged: Bool? = nil) {
+            self.sha = sha
+            self.dirty = dirty
+            self.configChanged = configChanged
+        }
     }
 
     public struct Excluded: Codable, Sendable {
@@ -513,6 +526,8 @@ public struct RunReport: Codable, Sendable {
         public var score: Double?
         /// detected / (detected + Survived)
         public var reachedScore: Double?
+        /// The macro target that the file belongs to (`macroTargetFiles`). Absent for other files.
+        public var macroTarget: String? = nil
     }
 
     /// `all` (everything) / `diff` (narrowed with `--since`) / `only` (specified with `--only`)
@@ -562,6 +577,9 @@ public struct RunReport: Codable, Sendable {
         /// `impact`: the map's commit, the files changed since, how many suites were chosen (nil: the whole selection
         /// ran), suites that the map did not know, and why the whole selection ran.
         public var impact: Impact?
+        /// true: this run could not record which tests execute each mutant, because `--select-tests reach` is not
+        /// available where it ran (Linux). Absent otherwise.
+        public var reachUnavailable: Bool?
         public struct Impact: Codable, Sendable {
             public var commit: String
             public var changedFiles: [String]
@@ -713,7 +731,8 @@ public struct RunReport: Codable, Sendable {
             return FileScore(file: file, detected: rs.filter { $0.status.isDetected }.count,
                              survived: rs.filter { $0.status == .survived }.count,
                              notReached: rs.filter { $0.status == .notReached }.count,
-                             score: Self.score(rs, reachedOnly: false), reachedScore: Self.score(rs, reachedOnly: true))
+                             score: Self.score(rs, reachedOnly: false), reachedScore: Self.score(rs, reachedOnly: true),
+                             macroTarget: macroTargetFiles?[file])
         }
     }
 

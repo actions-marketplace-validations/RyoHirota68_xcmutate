@@ -1415,6 +1415,8 @@ struct Run: ParsableCommand {
         let acceptedURL = accepted.map { URL(fileURLWithPath: $0, relativeTo: cwd) } ?? rootURL.appendingPathComponent(AcceptedFile.defaultName)
         config.accepted = try AcceptedFile.load(acceptedURL)
         config.copyRoot = layout.copyRoot
+        config.configFile = configURL
+        config.progressFile = reports.progressFile.map { URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL }
         config.resume = resume
         config.giveUpUnfinished = workChoice?.ownUnfinishedElsewhere ?? []
         config.settings = RunProfile.settings(of: profileExpansion)
@@ -1830,7 +1832,7 @@ struct InitCommand: ParsableCommand {
     var project: String?
     @Option(help: "Swift package directory.")
     var package: String?
-    @Option(help: "Scheme (default: the only one, or with --yes the one named after the project).")
+    @Option(help: "Scheme (default: the only one, or with --yes the one named after the project; for a package, <name>-Package when there is one).")
     var scheme: String?
     @Option(help: "Destination (default: macOS for a package, the booted iOS simulator for a project).")
     var destination: String?
@@ -1972,9 +1974,10 @@ struct Accept: ParsableCommand {
             for case let result as [String: Any] in results {
                 guard let m = result["mutant"] as? [String: Any], let key = m["key"] as? String,
                       let file = m["file"] as? String, let start = m["start"] as? [String: Any] else { continue }
-                let change = (m["operator"] as? String) == "side-effect-removal"
-                    ? "remove `\(m["original"] as? String ?? "")`"
-                    : "\(m["original"] as? String ?? "") -> \(m["replacement"] as? String ?? "")"
+                let original = m["original"] as? String ?? "", replacement = m["replacement"] as? String ?? ""
+                let removal = ["side-effect-removal", "closure-statement-removal"].contains(m["operator"] as? String ?? "")
+                let change = !removal ? "\(original) -> \(replacement)"
+                    : replacement.isEmpty ? "remove `\(original)`" : "replace `\(original)` with `\(replacement)`"
                 locations[key] = "\(file):\(start["line"] as? Int ?? 0):\(start["column"] as? Int ?? 0) \(change)"
                 statuses[key] = result["status"] as? String
             }

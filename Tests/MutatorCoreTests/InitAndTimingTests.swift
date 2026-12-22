@@ -34,6 +34,35 @@ struct InitAndTimingTests {
     /// A faster mode that was slower in the trial is not chosen, even with the same verdicts (on an app the faster
     /// modes took 215.9 s against 140 s and were chosen); the runs without mutants at the start of a shared process
     /// do not count against it, because they are paid once per process.
+    @Test func aPackageWithSeveralProductsTakesItsPackageScheme() {
+        // A package with several products: only <name>-Package has the test targets
+        let schemes = ["Layout", "Layout-Dynamic", "Layout-Package"]
+        #expect(ProjectSetup.preferredScheme(schemes, name: "Layout", kind: "package") == "Layout-Package")
+        // One product and no <name>-Package: the product's scheme
+        #expect(ProjectSetup.preferredScheme(["Layout", "Helper"], name: "Layout", kind: "package") == "Layout")
+        // A workspace or project keeps the scheme named after it first
+        #expect(ProjectSetup.preferredScheme(["App", "App-Package"], name: "App", kind: "workspace") == "App")
+        #expect(ProjectSetup.preferredScheme(["App-Package", "Other"], name: "App", kind: "project") == "App-Package")
+        #expect(ProjectSetup.preferredScheme(["Other", "More"], name: "App", kind: "package") == nil)
+    }
+
+    @Test func aSchemeWithoutUnitTestsNamesTheOtherSchemes() {
+        var facts = ProjectSetup.Facts(container: ("package", "."), scheme: "Layout", destination: "platform=macOS", isSimulator: false)
+        facts.otherSchemes = ["Layout-Dynamic", "Layout-Package"]
+        let message = ProjectSetup.noUnitTestTargetMessage(facts)
+        #expect(message == "the scheme Layout has no unit-test target; the package also has the schemes Layout-Package, Layout-Dynamic. Name a scheme whose test action has unit tests with --scheme")
+        // UI tests are mentioned only when the scheme has UI test targets
+        #expect(!message.contains("UI test"))
+        facts.uiTargets = ["LayoutUITests"]
+        facts.otherSchemes = []
+        #expect(ProjectSetup.noUnitTestTargetMessage(facts) == "the scheme Layout has no unit-test target (only UI test targets: LayoutUITests; UI tests are not supported). Name a scheme whose test action has unit tests with --scheme")
+        // A build that fails because the scheme has no test action names the other schemes too
+        facts.otherSchemes = ["Layout-Package"]
+        let failed = ProjectSetup.buildFailure(log: "xcodebuild: error: Scheme Layout is not currently configured for the test action.\n", logPath: "/tmp/build.log", facts: facts)
+        #expect(failed.contains("\n  The scheme Layout has no test action; the package also has the schemes Layout-Package. Name a scheme whose test action has unit tests with --scheme"))
+        #expect(!ProjectSetup.buildFailure(log: "error: something else\n", logPath: "/tmp/build.log", facts: facts).contains("no test action"))
+    }
+
     @Test func aFasterModeThatWasSlowerInTheTrialIsNotChosen() {
         let plain = Self.trial(seconds: 140)
         let slower = ProjectSetup.recommend(facts: Self.facts(), plain: plain, fast: Self.trial(seconds: 215.9), fastOptions: Self.fastOptions)
@@ -54,11 +83,44 @@ struct InitAndTimingTests {
     /// share of mutants that were run (50 mutants were estimated at 183 minutes; 33 took 22).
     @Test func theEstimateSeparatesFixedCostsFromTheCostPerMutant() {
         // 10 of 20 mutants run, 300 s of which 120 s at the start of the process: 18 s each; 60 + 60 + 120 s fixed
-        let estimate = ProjectSetup.estimate(plain: Self.trial(seconds: 400), fast: Self.trial(seconds: 300, startup: 120, executed: 10, mutants: 20), mutants: 50)
+        let estimate = ProjectSetup.estimate(plain: Self.trial(seconds: 400), fast: Self.trial(seconds: 300, startup: 120, executed: 10, mutants: 20), mutants: 50, measuredWith: "the trial with --select-tests reach --shared-process")
         // 240 + 18 × 50 × 0.5 = 690 s
         #expect(estimate.hasPrefix("a pull request with 50 mutants: roughly 12 minutes after the build"))
-        #expect(estimate.contains("10 of 20 mutants were run, 18.0 s each; 240 s do not depend on the number of mutants"))
-        #expect(ProjectSetup.estimate(plain: Self.trial(seconds: 0, executed: 0), fast: nil, mutants: 50).hasPrefix("no estimate"))
+        #expect(estimate.contains("(measured in the trial with --select-tests reach --shared-process. In it 10 of 20 mutants were run, 18.0 s each; 240 s do not depend on the number of mutants"))
+        #expect(ProjectSetup.estimate(plain: Self.trial(seconds: 0, executed: 0), fast: nil, mutants: 50, measuredWith: "").hasPrefix("no estimate"))
+    }
+
+    /// The estimate comes from a trial that ran as the written pr profile: trial 2 when the faster modes are written,
+    /// else trial 3 (one process per mutant with --select-tests reach). Before, it came from trial 1, every mutant
+    /// against all tests: on a project with about 1,500 tests it was twice the time that the written profile took.
+    /// Without trial 3 it says that it was measured against all tests, which the profiles do not do.
+    @Test func theEstimateComesFromATrialThatRunsAsTheWrittenProfile() {
+        #expect(ProjectSetup.reachOptions == ["--select-tests", "reach", "--shared-process", "off"])
+        var differing = Self.trial(seconds: 50)
+        differing.statuses["k0"] = "Survived"
+        let plain = Self.trial(seconds: 400, baseline: 70)
+        // Not written (other verdicts): from trial 3, its baseline included
+        let reach = Self.trial(seconds: 200, baseline: 60)
+        let notWritten = ProjectSetup.recommend(facts: Self.facts(), plain: plain, fast: differing, fastOptions: Self.fastOptions, reach: reach)
+        #expect(notWritten.run["sharedProcess"] as? Bool == false && notWritten.profiles["pr"]?["selectTests"] as? String == "reach")
+        #expect(notWritten.estimate.contains("(measured in the trial with --select-tests reach --shared-process off, as the profiles run. In it 10 of 10 mutants were run, 20.0 s each; 120 s do not depend"))
+        // The verdicts of trial 3 decide nothing
+        var otherVerdicts = reach
+        otherVerdicts.statuses["k1"] = "Survived"
+        #expect(ProjectSetup.recommend(facts: Self.facts(), plain: plain, fast: differing, fastOptions: Self.fastOptions, reach: otherVerdicts).reasons == notWritten.reasons)
+        // Trial 3 did not complete, or there was none: trial 1's, said to be against all tests
+        let failed = ProjectSetup.recommend(facts: Self.facts(), plain: plain, fast: differing, fastOptions: Self.fastOptions, reach: ProjectSetup.Trial(exitCode: 1))
+        #expect(failed.estimate.contains("(measured in the trial with --shared-process off, every mutant against all tests, not as the profiles run: trial 3 with --select-tests reach --shared-process off did not complete (exit code 1); their selectTests: reach runs the suites that reached each mutant, which usually takes less. In it 10 of 10 mutants were run, 40.0 s each;"))
+        #expect(ProjectSetup.recommend(facts: Self.facts(), plain: plain, fast: differing, fastOptions: Self.fastOptions).estimate.contains("not as the profiles run: there was no trial with --select-tests reach"))
+        // Written: trial 2's, whatever trial 3 gave
+        let written = ProjectSetup.recommend(facts: Self.facts(), plain: plain, fast: Self.trial(seconds: 50), fastOptions: Self.fastOptions, reach: reach)
+        #expect(written.profiles["pr"]?["sharedProcess"] as? String == "auto")
+        #expect(written.estimate.contains("(measured in the trial with --select-tests reach --shared-process. In it 10 of 10 mutants were run, 5.0 s each;"))
+        // On Linux the profiles run every mutant against all tests, as trial 1 did
+        var linuxFacts = Self.facts(simulator: false)
+        linuxFacts.onLinux = true
+        let linux = ProjectSetup.recommend(facts: linuxFacts, plain: plain, fast: nil, fastOptions: [])
+        #expect(linux.profiles["pr"]?["selectTests"] == nil && linux.estimate.contains("(measured in the trial with --shared-process off, as the profiles run on Linux. In it"))
     }
 
     /// The trial's numbers come from its JSON report: the runs at the start of shared processes are taken out of the
@@ -72,6 +134,31 @@ struct InitAndTimingTests {
         let trial = ProjectSetup.read(report: report, into: ProjectSetup.Trial(exitCode: 0))
         #expect(trial.secondsPerMutant == 20 && trial.startupSeconds == 60 && trial.executed == 2 && trial.mutants == 3 && trial.finalBaselineSeconds == 31)
         #expect(trial.statuses == ["a": "Killed", "b": "NotReached"])
+    }
+
+    /// A value of --only-testing or --skip-testing that matched no test of trial 1 is shown, each one, because init
+    /// writes the values into `run`; other warnings are not.
+    @Test func filterValuesThatMatchedNoTestAreShown() {
+        let report: [String: Any] = [
+            "warnings": [
+                ["kind": "testFilterUnmatched", "message": "--skip-testing AppTests/Nope left no test out: no suite Nope of AppTests ran in the baseline"],
+                ["kind": "stateLeak", "message": "other"],
+                ["kind": "testFilterUnmatched", "message": "--only-testing AppTest selected no test: AppTest is not a test target of the run"],
+            ],
+        ]
+        let trial = ProjectSetup.read(report: report, into: ProjectSetup.Trial(exitCode: 0))
+        #expect(trial.testFilterFindings.count == 2)
+        var facts = Self.facts()
+        facts.skipTesting = ["AppTests/Nope"]
+        let lines = ProjectSetup.testFilterLines(trial, facts: facts)
+        #expect(lines.count == 3)
+        #expect(lines[0] == "  warning: --skip-testing AppTests/Nope left no test out: no suite Nope of AppTests ran in the baseline")
+        #expect(lines[1].contains("init writes these values into `run`"))
+        // A value that init chose itself (a unit-test target, beside UI test targets) is named, without the advice
+        #expect(lines[2] == "  warning: --only-testing AppTest selected no test: AppTest is not a test target of the run (a test target that init chose; it is written into `run` with the others)")
+        let chosenOnly = ProjectSetup.testFilterLines(trial, facts: Self.facts())
+        #expect(chosenOnly.count == 2 && !chosenOnly.contains { $0.contains("correct them") })
+        #expect(ProjectSetup.testFilterLines(ProjectSetup.Trial(exitCode: 0), facts: facts).isEmpty)
     }
 
     /// The sample is taken near the code being worked on: the files given, the directory of --path, or the current
@@ -295,7 +382,38 @@ struct InitAndTimingTests {
         let inCopy = ProjectSetup.buildFailure(log: "/r/App/Generated.swift: error: Build input file cannot be found: '/r/App/Generated.swift'\n", logPath: "/w/build.log", facts: prepared)
         #expect(inCopy.contains("This build runs in a copy of the project after the --prepare command") && inCopy.contains("missing in the copy after the --prepare command. Make the command create it"))
         #expect(!inCopy.contains("in the checkout"))
+        // #185: --package with a workspace beside Package.swift: the build ran in a copy without it, and no command
+        // created anything there
+        var package = ProjectSetup.Facts(container: ("package", "."), scheme: "Pkg", destination: "platform=macOS", isSimulator: false)
+        package.removedBesidePackage = ["Pkg.xcworkspace"]
+        let withoutWorkspace = ProjectSetup.buildFailure(log: "/r/Sources/Generated.swift: error: Build input file cannot be found: '/r/Sources/Generated.swift'\n", logPath: "/w/build.log", facts: package)
+        #expect(withoutWorkspace.contains("This build runs in a copy of the project, without Pkg.xcworkspace beside Package.swift (xcodebuild would build those instead of the package), as the trials do"))
+        #expect(withoutWorkspace.contains("The file is missing in the copy, which leaves out what git ignores") && withoutWorkspace.contains("give init --prepare '<command>'"))
+        #expect(!withoutWorkspace.contains("in the checkout") && !withoutWorkspace.contains("after the --prepare command"))
+        package.prepare = "./generate.sh"
+        #expect(ProjectSetup.buildFailure(log: "", logPath: "/w/build.log", facts: package).contains("This build runs in a copy of the project after the --prepare command, without Pkg.xcworkspace beside Package.swift"))
+        // #174: package macros that xcodebuild was not allowed to use: the option, given to init, which writes it into `run`
+        let macros = ProjectSetup.buildFailure(log: Self.untrustedMacrosLog, logPath: "/w/build.log", facts: Self.facts())
+        #expect(macros.contains("Macro “CasePathsMacros” from package “swift-case-paths” must be enabled before it can be used"))
+        #expect(macros.contains("refuses the macros of Swift packages that have not been trusted") && macros.contains("trusts every macro"))
+        #expect(macros.contains("Give init --build-arg=-skipMacroValidation") && macros.contains("`run.buildArg`") && macros.hasSuffix("log: /w/build.log"))
+        // With the compiler's errors in the code that uses the macros (a plugin "not found"): the macros first, not a missing file
+        let withCompiler = ProjectSetup.buildFailure(log: Self.untrustedMacrosWithCompilerErrorsLog, logPath: "/w/build.log", facts: Self.facts())
+        #expect(withCompiler.contains("Give init --build-arg=-skipMacroValidation") && !withCompiler.contains("A file was not found"))
+        #expect(withCompiler.components(separatedBy: "\n")[1].contains("must be enabled before it can be used"))
     }
+
+    /// The lines of a build that stopped at untrusted package macros, as xcodebuild 26 prints them (#174).
+    static let untrustedMacrosLog = """
+        /w/SourcePackages/checkouts/swift-case-paths/Package@swift-6.1.swift:PACKAGE-TARGET:CasePathsMacros: error: Macro “CasePathsMacros” from package “swift-case-paths” must be enabled before it can be used
+        /w/SourcePackages/checkouts/swift-perception/Package.swift:PACKAGE-TARGET:PerceptionMacros: error: Macro “PerceptionMacros” from package “swift-perception” must be enabled before it can be used
+        ** TEST BUILD FAILED **
+
+        """
+
+    /// The same, with errors of the compiler in a file that uses one of the macros after more than five other errors.
+    static let untrustedMacrosWithCompilerErrorsLog = (1...6).map { "/w/App/Feature\($0).swift:3:2: error: external macro implementation type 'CasePathsMacros.CasePathableMacro' could not be found for macro 'CasePathable()'; plugin for module 'CasePathsMacros' not found\n" }.joined()
+        + untrustedMacrosLog
 
     /// #136: with --prepare, the discovery build builds a copy of the project after the command, as the trials do:
     /// a file that git ignores and that the command creates is there, the command gets the original directory, and the
@@ -321,6 +439,10 @@ struct InitAndTimingTests {
             // The checkout is as it was
             #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("App/Generated.swift").path))
             #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Copied.txt").path))
+            // Without a command, only the copy
+            let plainCopy = try ProjectSetup.preparedCopy(options, command: nil, directory: directory.appendingPathComponent("work-plain"))
+            #expect(FileManager.default.fileExists(atPath: plainCopy.rootInCopy.appendingPathComponent("App/A.swift").path))
+            #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("work-plain/discovery-prepare.log").path))
             // A root below the top of the repository: the command runs in the root inside the copy, as in the trials
             let ios = root.appendingPathComponent("App")
             let sub = ProjectSetup.Options(root: ios, configFile: ios.appendingPathComponent("xcmutate.yml"), executable: "x", cwd: ios)
@@ -379,10 +501,122 @@ struct InitAndTimingTests {
         #expect(failed.hasPrefix("[trial 1 (one process per mutant): baseline]") && failed.contains("AppTests.CartTests/testTotal") && failed.contains("may depend on the state of that simulator"))
         // The way to leave the failing tests out, and the environment that xcodebuild gives the tests
         #expect(failed.contains("leave them out with --skip-testing <target>/<class>") && failed.contains("TEST_RUNNER_CI=1 gives them CI=1"))
+        // A selection that matched no test: the values to correct, not failing tests
+        var empty = ProjectSetup.Trial(exitCode: 6)
+        empty.stopped = "[baseline] no tests ran (check --only-testing / --select-tests / the test plan: the selection matched no test)\n    --only-testing AppTests/Nope selected no test: no suite Nope of AppTests ran in the baseline"
+        var filtered = Self.facts(simulator: false)
+        filtered.onlyTesting = ["AppTests/Nope"]
+        let none = "\(ProjectSetup.trialFailure(empty, name: "trial 1 (one process per mutant)", facts: filtered, trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(none.contains("--only-testing AppTests/Nope selected no test") && none.contains("The values given to init (--only-testing AppTests/Nope) may select no test"))
+        #expect(!none.contains("Fix the failing tests"))
+        // No value given to init: the test plan or the targets, not values that the user did not give
+        var noTests = ProjectSetup.Trial(exitCode: 6)
+        noTests.stopped = "[baseline] no tests ran (check --only-testing / --select-tests / the test plan: the selection matched no test)"
+        var plainFacts = Self.facts(simulator: false)
+        plainFacts.unitTargets = ["AppTests"]
+        let unfiltered = "\(ProjectSetup.trialFailure(noTests, name: "trial 1 (one process per mutant)", facts: plainFacts, trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(unfiltered.contains("The trial ran no test of the unit-test targets (AppTests). The test plan"))
+        #expect(!unfiltered.contains("Correct the values") && !unfiltered.contains("Fix the failing tests"))
+        // Values given, but none of them named by the run: they may be the cause, among others, and are not said to be wrong
+        plainFacts.skipTesting = ["AppTests/CartTests"]
+        let skipped = "\(ProjectSetup.trialFailure(noTests, name: "trial 1 (one process per mutant)", facts: plainFacts, trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(skipped.contains("The values given to init (--skip-testing AppTests/CartTests) may select no test (the run names above those it could tell), or the test plan"))
+        #expect(!skipped.contains("Correct the values"))
+        // A value that init passed itself (a unit-test target beside UI test targets) is not the user's to correct
+        var chosen = ProjectSetup.Trial(exitCode: 6)
+        chosen.stopped = noTests.stopped! + "\n    --only-testing AppTests selected no test: no test of AppTests ran in the baseline"
+        let byInit = "\(ProjectSetup.trialFailure(chosen, name: "trial 1 (one process per mutant)", facts: Self.facts(simulator: false), trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(!byInit.contains("values given to init") && byInit.contains("The test plan or the scheme may leave every test out"))
+        // A package under swift test has no test plan or scheme to blame
+        var package = Self.facts(simulator: false)
+        package.runner = .swiftpm
+        package.unitTargets = ["LibTests"]
+        let packaged = "\(ProjectSetup.trialFailure(noTests, name: "trial 1 (one process per mutant)", facts: package, trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(packaged.contains("The trial ran no test of the unit-test targets (LibTests). The targets hold no test") && !packaged.contains("scheme may leave"))
+        package.unitTargets = []
+        let unnamed = "\(ProjectSetup.trialFailure(noTests, name: "trial 1 (one process per mutant)", facts: package, trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(unnamed.contains("The trial ran no test. The targets hold no test") && !unnamed.contains("()"))
+        // How to list the tests, for each runner (#167)
+        #expect(unnamed.contains("`swift test list` shows the tests that SwiftPM finds") && !unnamed.contains("xcodebuild"))
+        #expect(unfiltered.contains("`xcodebuild test -enumerate-tests`, with the scheme App and a destination, lists the tests"))
+        // A failing baseline under swift test: no word on xcodebuild's environment, which swift test does not filter (#167)
+        var failing = ProjectSetup.Trial(exitCode: 6)
+        failing.stopped = "[baseline] tests fail with all mutants off (status 1)\n    LibTests.CartTests/testTotal"
+        let packageFailed = "\(ProjectSetup.trialFailure(failing, name: "trial 1 (one process per mutant)", facts: package, trialDestination: "platform=macOS", simulator: nil, output: "", outputPath: "p.log"))"
+        #expect(packageFailed.contains("Fix the failing tests") && !packageFailed.contains("TEST_RUNNER_") && !packageFailed.contains("xcodebuild"))
         // No message from the run: the end of its output
         let other = "\(ProjectSetup.trialFailure(ProjectSetup.Trial(exitCode: 64), name: "trial 1 (one process per mutant)", facts: Self.facts(simulator: false), trialDestination: "platform=macOS", simulator: nil, output: "Error: Unknown option '--nope'\n", outputPath: "p.log"))"
         #expect(other.hasPrefix("[trial 1 (one process per mutant)] the trial run (scheme App, destination platform=macOS) stopped with exit code 64. The last lines of its output:\n    Error: Unknown option '--nope'"))
         #expect("\(ProjectSetup.Failure(phase: "discovery", "x"))" == "[discovery] x")
+    }
+
+    /// A long message of a run that stopped (a baseline failure whose assertion prints a whole expanded macro, #181) is
+    /// cut around the lines that say what differed, not after its first 40 lines: the start of each failure, the lines
+    /// marked `+` / `−` with one line around them, the notes about options and the path of the log are kept, and each gap
+    /// says how many lines it left out.
+    @Test func aLongStoppedMessageKeepsTheDifferingLinesAndTheLog() throws {
+        let work = "/w/xcmutate-init-2"
+        // The failures as the run writes them: further lines of a message after six spaces. Lines of the messages that
+        // look like the run's own (`key: value`, a list of `dump()`) do not take the room of the differing lines
+        let context = (1...60).map { "  value\($0): \($0)" }
+        let expansion = (["failed - Expanded output (+) differed from expected output (−). Difference: …", "", "struct Expanded {"] + context
+            + ["  case .alert:", "−   return .alert(store.scope(\\.alert))", "+   return .alert(store._scope(\\.alert))", "  case .settings:"]
+            + context + ["}"]).joined(separator: "\n")
+        let snapshot = (["failed - Snapshot does not match reference."] + context + ["−Hello", "+World"] + context).joined(separator: "\n")
+        let dumped = (["XCTAssertEqual failed"] + (1...30).flatMap { ["- item \($0)", "  log: [\($0)]"] }).joined(separator: "\n")
+        let failures = RunSession.failureLines([
+            TestSummary.Failure(test: "MacroTests/testExpansion()", message: expansion),
+            TestSummary.Failure(test: "AppTests/`adds two numbers`()", message: dumped),
+            TestSummary.Failure(test: "testFree()", message: snapshot),
+            TestSummary.Failure(test: "AppTests (4242) encountered an error", message: "the host ended unexpectedly"),
+        ])
+        #expect(failures.hasPrefix("\n    MacroTests/testExpansion(): failed - Expanded output") && failures.contains("\n      struct Expanded {\n        value1: 1\n"))
+        #expect(failures.contains("\n      −Hello\n      +World\n") && failures.contains("Difference: …\n\n      struct"))
+        let output = ["xcmutate: running the tests without mutants...",
+                      "xcmutate: stopped: \(RunError.stage("baseline", "tests fail with all mutants off (status 65)" + failures + "\n    --only-testing MacroTests/Nope selected no test: no suite Nope of MacroTests ran in the baseline", log: "\(work)/work-plain/logs/baseline.log"))",
+                      "xcmutate: work directory \(work)/work-plain: 1.2 GB, kept for the next run"].joined(separator: "\n")
+        let message = try #require(ProjectSetup.stoppedMessage(inOutput: output))
+        let lines = message.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        #expect(lines.first == "[baseline] tests fail with all mutants off (status 65)")
+        #expect(lines.count < 60)
+        // The differing lines and the line around them, the start of each failure, the note and the log
+        for kept in ["    MacroTests/testExpansion(): failed - Expanded output (+) differed", "      struct Expanded {", "        case .alert:",
+                     "      −   return .alert(store.scope(", "      +   return .alert(store._scope(", "        case .settings:",
+                     "    AppTests/`adds two numbers`(): XCTAssertEqual failed", "    testFree(): failed - Snapshot", "      −Hello", "      +World",
+                     "    AppTests (4242) encountered an error", "    --only-testing MacroTests/Nope selected no test"] {
+            #expect(lines.contains { $0.hasPrefix(kept) }, "\(kept)")
+        }
+        #expect(message.hasSuffix("\n  log: \(work)/work-plain/logs/baseline.log"))
+        // Each gap is counted, and the counts add up to what the note says was left out
+        let gaps = lines.compactMap { line -> Int? in
+            guard line.hasPrefix("    … "), line.hasSuffix(" left out") else { return nil }
+            return Int(line.dropFirst(6).prefix { $0.isNumber })
+        }
+        #expect(gaps.count >= 2 && !lines.contains("        value30: 30") && !lines.contains("      - item 20") && !lines.contains("        log: [20]"))
+        #expect(lines.contains("    (\(gaps.reduce(0, +)) lines of the message left out: the output of the trial has all of them)"))
+        // The note comes last, before the path of the log
+        let note = try #require(lines.firstIndex { $0.hasPrefix("    (") })
+        #expect(lines[(note + 1)...].allSatisfy { $0.isEmpty || $0.hasPrefix("  log: ") })
+
+        // A message of many failures keeps the first ones, and still the log
+        let many = (1...70).map { "    AppTests.CartTests/test\($0): failed" }
+        let cut = try #require(ProjectSetup.stoppedMessage(inOutput: (["xcmutate: stopped: [baseline] tests fail with all mutants off (status 65)"] + many + ["  log: /w/b.log"]).joined(separator: "\n")))
+        #expect(cut.contains("test40: failed") && !cut.contains("test41: failed") && cut.contains("    … 30 lines left out") && cut.hasSuffix("  log: /w/b.log"))
+
+        // A failure without differing lines (a crash) shows its first lines, as many as there is room for
+        let crash = RunSession.failureLines([TestSummary.Failure(test: "AppTests/testCrash()", message: (["Crash: EXC_BAD_ACCESS"] + (1...200).map { "frame \($0)" }).joined(separator: "\n"))])
+        let crashCut = ProjectSetup.shortenedStoppedLines(crash.split(separator: "\n").map(String.init) + ["  log: /w/b.log"])
+        #expect(crashCut.contains("      frame 38") && !crashCut.contains("      frame 40") && crashCut.contains("    … 161 lines left out"))
+        // One failure with many differing lines leaves room for those of the next
+        let added = (["failed - Expanded output (+) differed"] + (1...100).map { "+ line \($0)" }).joined(separator: "\n")
+        let both = RunSession.failureLines([TestSummary.Failure(test: "MacroTests/testNew()", message: added),
+                                            TestSummary.Failure(test: "SnapshotTests/testText()", message: (["failed"] + context + ["−Hello", "+World"]).joined(separator: "\n"))])
+        let bothCut = ProjectSetup.shortenedStoppedLines(both.split(separator: "\n").map(String.init) + ["  log: /w/b.log"])
+        #expect(bothCut.contains("      −Hello") && bothCut.contains("      +World") && bothCut.contains("      + line 1") && bothCut.count < 50)
+
+        // A short message is kept whole
+        let short = ["    AppTests.CartTests/testTotal: failed"] + (1...38).map { "      line \($0)" } + ["  log: /w/b.log"]
+        #expect(ProjectSetup.shortenedStoppedLines(short) == short)
     }
 
     /// The times printed are those measured: the discovery build apart from the builds of the trials in their copies,
@@ -401,6 +635,8 @@ struct InitAndTimingTests {
         stopped.stopped = "[build] x"
         #expect(ProjectSetup.timingLines(discovery: nil, prepare: 12, build: 95, buildInCopy: true, trials: [])
                 == ["copy and --prepare command for the discovery build: 12 s", "discovery build (build-for-testing in a copy, with --prepare): 95 s"])
+        #expect(ProjectSetup.timingLines(discovery: nil, prepare: 2, build: 30, buildInCopy: true, prepared: false, trials: [])
+                == ["copy for the discovery build: 2.0 s", "discovery build (build-for-testing in a copy): 30 s"])
         let lines = ProjectSetup.timingLines(discovery: 3.2, build: 95, trials: [("trial 1 (one process per mutant)", plain), ("trial 2 (--shared-process)", stopped), ("not run", ProjectSetup.Trial(exitCode: -1))])
         #expect(lines == [
             "finding the project, the scheme and the destination: 3.2 s",
@@ -689,5 +925,33 @@ struct InitAndTimingTests {
         do { let stalled = back.stalled(again, now: start.addingTimeInterval(61)); #expect(!stalled) }
         do { let stalled = back.stalled(again, now: start.addingTimeInterval(70)); #expect(!stalled) }
         do { let stalled = back.stalled(again, now: start.addingTimeInterval(71)); #expect(stalled) }
+    }
+
+    /// #185: xcodebuild builds a workspace or project in the package directory instead of the package; the copy of
+    /// --package is made without those at the top of the package directory, and only where there is a Package.swift.
+    @Test func theWorkspacesAndProjectsBesideAPackageAreRemovedFromTheCopy() throws {
+        try withTemporaryDirectory { directory in
+            let fm = FileManager.default
+            for path in ["Pkg.xcworkspace", "Example.xcodeproj", "Sources/Lib", "Example/App.xcodeproj"] {
+                try fm.createDirectory(at: directory.appendingPathComponent(path), withIntermediateDirectories: true)
+            }
+            try "x".write(to: directory.appendingPathComponent("Pkg.xcworkspace/contents.xcworkspacedata"), atomically: true, encoding: .utf8)
+            #expect(PackageContainers.beside(in: directory) == ["Example.xcodeproj", "Pkg.xcworkspace"])
+            // No Package.swift: nothing is removed
+            #expect(try PackageContainers.remove(in: directory, insideCopy: directory) == [])
+            #expect(fm.fileExists(atPath: directory.appendingPathComponent("Pkg.xcworkspace").path))
+            try "// swift-tools-version:5.9\n".write(to: directory.appendingPathComponent("Package.swift"), atomically: true, encoding: .utf8)
+            // A directory outside the copy, also one reached through a symbolic link inside it, is never touched
+            let copy = directory.appendingPathComponent("Sources")
+            #expect(try PackageContainers.remove(in: directory, insideCopy: copy) == [])
+            try fm.createSymbolicLink(at: copy.appendingPathComponent("Out"), withDestinationURL: directory)
+            #expect(try PackageContainers.remove(in: copy.appendingPathComponent("Out"), insideCopy: copy) == [])
+            #expect(PackageContainers.beside(in: directory) == ["Example.xcodeproj", "Pkg.xcworkspace"])
+            #expect(try PackageContainers.remove(in: directory, insideCopy: directory) == ["Example.xcodeproj", "Pkg.xcworkspace"])
+            #expect(PackageContainers.beside(in: directory).isEmpty)
+            // Only the top of the package directory: a project further down is not one that xcodebuild picks up there
+            #expect(fm.fileExists(atPath: directory.appendingPathComponent("Example/App.xcodeproj").path))
+            #expect(fm.fileExists(atPath: directory.appendingPathComponent("Sources/Lib").path))
+        }
     }
 }

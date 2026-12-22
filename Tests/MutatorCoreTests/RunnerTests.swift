@@ -112,6 +112,11 @@ struct RunnerTests {
         #expect(scheme.contains("Check --scheme"))
         #expect(scheme.contains("<name>-Package"))
         #expect(!scheme.contains("signing"))
+        #expect(!scheme.contains("With --package"))
+        // #185: a scheme of a workspace that was removed from beside the package: not a scheme of the package
+        let besidePackage = RunSession.buildFailureWithoutCompilerErrors(log: "xcodebuild: error: The workspace named \"Kit\" does not contain a scheme named \"KitApp\".\n", removedBesidePackage: ["Kit.xcworkspace"])
+        #expect(besidePackage.contains("it removed Kit.xcworkspace beside Package.swift from its copy") && besidePackage.contains("give --workspace or --project in place of --package"))
+        #expect(!RunSession.buildFailureWithoutCompilerErrors(log: "error: Signing for \"App\" requires a development team.\n", removedBesidePackage: ["Kit.xcworkspace"]).contains("With --package"))
         let signing = RunSession.buildFailureWithoutCompilerErrors(log: "error: Signing for \"App\" requires a development team. Select a development team in the Signing & Capabilities editor. (in target 'App')\n** TEST BUILD FAILED **\n")
         #expect(signing.contains("CODE_SIGNING_ALLOWED=NO"))
         // Without Xcode (only the Command Line Tools, or a developer directory that does not exist)
@@ -123,6 +128,17 @@ struct RunnerTests {
         }
         let packages = RunSession.buildFailureWithoutCompilerErrors(log: "xcodebuild: error: Could not resolve package dependencies:\n  Authentication failed\n")
         #expect(packages.contains("--package-cache"))
+        // #174: package macros that were not trusted: no compiler error, and the option for a run and for the config file
+        #expect(CompilerDiagnostic.errors(inLog: InitAndTimingTests.untrustedMacrosLog).isEmpty)
+        let macros = RunSession.buildFailureWithoutCompilerErrors(log: InitAndTimingTests.untrustedMacrosLog)
+        #expect(macros.contains("PerceptionMacros") && macros.contains("have not been trusted on this machine"))
+        #expect(macros.contains("Pass --build-arg=-skipMacroValidation, or write `buildArg: -skipMacroValidation` into `run`") && !macros.contains("Give init"))
+        let withCompiler = RunSession.buildFailureWithoutCompilerErrors(log: InitAndTimingTests.untrustedMacrosWithCompilerErrorsLog)
+        #expect(withCompiler.hasPrefix("build-for-testing failed (package macros were not enabled; not caused by a mutant):\n    /w/SourcePackages/checkouts/swift-case-paths"))
+        #expect(withCompiler.contains("Pass --build-arg=-skipMacroValidation"))
+        // Without macros, the last five error lines, where xcodebuild says what stopped it
+        let many = RunSession.buildFailureWithoutCompilerErrors(log: (1...7).map { "error: step \($0) failed\n" }.joined())
+        #expect(!many.contains("step 2 failed") && many.contains("step 3 failed") && many.contains("step 7 failed"))
         // A destination that names no device here: which one, where it came from, and how to name a simulator
         let log = "xcodebuild: error: Unable to find a destination matching the provided destination specifier:\n\t\t{ platform:iOS Simulator, OS:27.2, name:iPhone Duo }\n"
         let destination = RunSession.buildFailureWithoutCompilerErrors(log: log, destination: "platform=iOS Simulator,name=iPhone Duo,OS=27.2", destinationSource: "--profile pr in xcmutate.yml")

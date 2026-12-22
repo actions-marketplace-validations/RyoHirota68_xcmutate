@@ -84,12 +84,18 @@ public enum ShardMerge {
         for index in results.indices { results[index].mutant.id = index }
         var warnings: [RunWarning] = []
         var seenWarnings: Set<String> = []
-        for w in ordered.flatMap(\.warnings) where seenWarnings.insert("\(w.kind)\u{0}\(w.message)\u{0}\(w.key ?? "")\u{0}\(w.file ?? "")").inserted {
+        // Each shard counted the mutants of its own share in the files of macro targets: one warning for all of them below
+        for w in ordered.flatMap(\.warnings) where w.kind != "macroTarget" && seenWarnings.insert("\(w.kind)\u{0}\(w.message)\u{0}\(w.key ?? "")\u{0}\(w.file ?? "")").inserted {
             warnings.append(w)
         }
+        let macroTargetFiles = ordered.compactMap(\.macroTargetFiles).reduce(into: [String: String]()) { $0.merge($1) { a, _ in a } }
+        let macroMutants = results.filter { macroTargetFiles[$0.mutant.file] != nil }.count
+            + ordered.flatMap(\.pendingKeys).filter { key in macroTargetFiles[key.components(separatedBy: "::").first ?? ""] != nil }.count
+        if let warning = MacroTargets.warning(mutantCount: macroMutants, files: macroTargetFiles) { warnings.append(warning) }
         var merged = first.report
         merged.results = results
         merged.warnings = warnings
+        merged.macroTargetFiles = macroTargetFiles.isEmpty ? nil : macroTargetFiles
         merged.shard = nil
         merged.mergedShards = count
         // Shards started with different arguments (one simulator each) have no one command that stands for all of them
@@ -97,6 +103,7 @@ public enum ShardMerge {
         merged.startedAt = ordered.map(\.startedAt).min() ?? first.report.startedAt
         merged.finishedAt = ordered.map(\.finishedAt).max() ?? first.report.finishedAt
         if ordered.contains(where: { $0.commit?.dirty == true }) { merged.commit?.dirty = true }
+        if ordered.contains(where: { $0.commit?.configChanged == true }) { merged.commit?.configChanged = true }
         // A shard of a version that left the bodies of @inlinable declarations out does not have their mutants
         merged.inlinableBodies = ordered.allSatisfy { $0.inlinableBodies == true } ? true : nil
         merged.interrupted = ordered.contains { $0.interrupted }

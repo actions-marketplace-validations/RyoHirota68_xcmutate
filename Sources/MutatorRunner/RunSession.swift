@@ -15,6 +15,11 @@ public struct RunConfiguration: Sendable {
     /// Shell command run in the work copy before the build (XcodeGen, etc.).
     public var prepareCommand: String?
     public var workDirectory: URL
+    /// The config file that the run read (`--config`, or the one at the root), whether or not it exists. Its changes do
+    /// not make the working tree dirty (`RunSession.commit(of:ignoring:)`).
+    public var configFile: URL?
+    /// `--progress-file`, which the run writes from its start. Its changes do not make the working tree dirty either.
+    public var progressFile: URL?
     public var timeoutFactor: Double
     public var timeoutConstant: Double
     public var baselineTimeout: Double
@@ -388,6 +393,12 @@ public final class RunSession {
             selected = selected.filter { ShardAssignment.share(of: $0.key, count: shard.count) == shard.index - 1 }
             progress("--shard \(shard.index)/\(shard.count): \(selected.count) of \(keys.count) mutants")
         }
+        // Files of macro targets: their mutants take effect only in macro-expansion tests, which every report says
+        let macroTargetFiles = MacroTargets.locate(files: Array(Set(selected.map(\.file))).sorted(), root: config.root)
+        if let warning = MacroTargets.warning(mutantCount: selected.filter { macroTargetFiles[$0.file] != nil }.count, files: macroTargetFiles) {
+            progress("warning: " + warning.message)
+            warnings.append(warning)
+        }
         durations.generationSeconds = Date().timeIntervalSince(start)
         progress("\(selected.count) mutant\(selected.count == 1 ? "" : "s") in \(config.files.count) file\(config.files.count == 1 ? "" : "s") (\(ignored.count) ignored)")
         let timeLimit = config.timeLimit.map { TimeLimit(seconds: $0, describedAs: config.timeLimitText ?? "\(Int($0))s") }
@@ -412,7 +423,7 @@ public final class RunSession {
         var pending: [String] = []
         var resumedCount = 0
         var reuseSummary: RunReport.ReuseSummary?
-        let commit = Self.commit(of: config.root)
+        let commit = Self.commit(of: config.root, ignoring: ownPaths, configFiles: configPaths)?.commit
 
         // What the run after the verdicts learned about infection; nil until it passed (or with --no-record-infection)
         var infection: InfectionRecord?
@@ -447,6 +458,7 @@ public final class RunSession {
             report.settings = config.settings
             report.reproduction = config.reproduction
             report.excluded = config.excluded
+            report.macroTargetFiles = macroTargetFiles.isEmpty ? nil : macroTargetFiles
             return report
         }
 
@@ -516,6 +528,15 @@ public final class RunSession {
                 throw RunError.stage("prepare", "prepare command failed with status \(outcome.status)", log: log.path)
             }
         }
+        // --package: xcodebuild builds a workspace or project that it finds in the package directory instead of the
+        // package (it has no option that names a package), so those are removed from the copy, after the command
+        var removedBesidePackage: [String] = []
+        if config.xcode.runner == .xcodebuild, config.xcode.container.isEmpty, let directory = config.xcode.workingDirectory {
+            removedBesidePackage = try PackageContainers.remove(in: URL(fileURLWithPath: directory), insideCopy: layout.sourceDirectory)
+            if !removedBesidePackage.isEmpty {
+                progress("work copy: removed \(removedBesidePackage.joined(separator: ", ")) beside Package.swift in the copy, so that xcodebuild builds the package (--package)")
+            }
+        }
         durations.copySeconds = Date().timeIntervalSince(start)
         progress("work copy: \(copied) files at \(layout.sourceDirectory.path)")
 
@@ -555,7 +576,7 @@ public final class RunSession {
             let log = logsDirectory.appendingPathComponent("build-\(buildIndex).log")
             let bundle = resultsDirectory.appendingPathComponent("build-\(buildIndex).xcresult")
             buildIndex += 1
-            RunProgress.begin("build", hint: { RunProgress.compiledFiles(inLog: log.path).map { "\($0) source files compiled so far" } })
+            RunProgress.begin("build", hint: { [swiftPM = config.xcode.runner == .swiftpm] in RunProgress.buildHint(inLog: log.path, swiftPM: swiftPM) })
             progress(label)
             let outcome = try xcode.buildForTesting(resultBundle: bundle, log: log)
             try stopIfInterrupted()
@@ -575,6 +596,11 @@ public final class RunSession {
             // `observationErrors`) makes those mutants be built without it, and no mutant is blamed for such an error.
             // Errors in mutated branches are handled as always in the same step
             let failedText = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            // Package macros that xcodebuild was not allowed to use stop every build whatever the mutants: no mutant is
+            // blamed for errors in the code that uses them, and no build is spent on finding one
+            if !Self.untrustedMacroLines(inLog: failedText).isEmpty {
+                throw RunError.stage("build", Self.buildFailureWithoutCompilerErrors(log: failedText), log: log.path)
+            }
             if !observing.isEmpty, let split = observationErrors(in: failedText, mutants: active) {
                 // At most two such rounds: then no mutant is compared any more, and the build goes on as without
                 if !split.located { observationRounds += 1 }
@@ -605,7 +631,8 @@ public final class RunSession {
             if CompilerDiagnostic.errors(inLog: text).isEmpty {
                 throw RunError.stage("build", Self.buildFailureWithoutCompilerErrors(log: text, destination: config.xcode.destination,
                                                                                     destinationSource: Self.source(of: "destination", settings: config.settings),
-                                                                                    githubActions: DestinationAdvice.onGitHubActions)
+                                                                                    githubActions: DestinationAdvice.onGitHubActions,
+                                                                                    removedBesidePackage: removedBesidePackage)
                                      + missingFileHint(inLog: text), log: log.path)
             }
             // The diagnostics point neither at a mutant's line nor at a declaration containing a mutant (inside a macro expansion, another file, etc.): bisect to find them one by one
@@ -708,6 +735,12 @@ public final class RunSession {
                                                     skipTesting: config.xcode.skipTesting.isEmpty ? nil : config.xcode.skipTesting, matches: [])
         }
 
+        #if !os(macOS)
+        // XCTest on Linux writes the lines that start and end a test to standard output: no record of which tests
+        // reach a switch can be made, and the reports must not suggest --select-tests reach
+        testSelection?.reachUnavailable = true
+        #endif
+
         // If the test plan has several configurations, the tests run in every configuration for each mutant (the time is multiplied by the number of configurations)
         let configurations = Xcode.testConfigurationNames(xctestrun: xctestrun)
         if configurations.count > 1, !config.xcode.extraTestArguments.contains("-only-test-configuration") {
@@ -778,8 +811,8 @@ public final class RunSession {
             throw RunError.stage("baseline", message + filterNote, log: baselineLog.path)
         }
         guard baselineOutcome.status == 0, !baselineOutcome.timedOut, let summary = baselineSummary, summary.failedTests == 0 else {
-            let failures = baselineSummary?.failures.prefix(5).map { "\($0.test): \($0.message)" }.joined(separator: "\n    ") ?? ""
-            throw RunError.stage("baseline", "tests fail with all mutants off (status \(baselineOutcome.status)\(baselineOutcome.timedOut ? ", timed out" : ""))" + (failures.isEmpty ? "" : "\n    " + failures) + filterNote, log: baselineLog.path)
+            let failures = Self.failureLines(baselineSummary?.failures.prefix(5) ?? [])
+            throw RunError.stage("baseline", "tests fail with all mutants off (status \(baselineOutcome.status)\(baselineOutcome.timedOut ? ", timed out" : ""))" + failures + filterNote, log: baselineLog.path)
         }
         // A run with 0 tests is not treated as "passed" (e.g. when --select-tests auto or the --only-testing arguments match no test)
         guard summary.totalTestCount > 0 else {
@@ -807,13 +840,13 @@ public final class RunSession {
             let made = ReachSelector(reach: reach, suites: TestSuiteInfo.load(baselineBundle) ?? [], totalTestCount: summary.totalTestCount)
             selector = made
             if let mapURL = config.writeImpactMap {
-                if made.usable, let commit = Self.commit(of: config.root) {
+                if made.usable, let (commit, changes) = Self.commit(of: config.root, ignoring: ownPaths, configFiles: configPaths) {
                     let map = ImpactMap.make(reach: reach, suites: made.suites, mutants: active, commit: commit.sha, dirty: commit.dirty)
                     do {
                         try FileManager.default.createDirectory(at: mapURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try JSONEncoder.sortedPretty.encode(map).write(to: mapURL)
                         progress("impact map written: \(mapURL.path) (\(map.files.count) files, \(map.suites.count) suites, commit \(commit.sha.prefix(10))\(commit.dirty ? ", with uncommitted changes" : ""))")
-                        if commit.dirty { warnings.append(RunWarning(kind: "impactMapDirty", message: "The impact map was written from a working tree with uncommitted changes; it is filed under commit \(commit.sha.prefix(10)), which does not hold them.")) }
+                        if commit.dirty { warnings.append(RunWarning(kind: "impactMapDirty", message: "The impact map was written from a working tree with uncommitted changes (\(Self.listed(changes))); it is filed under commit \(commit.sha.prefix(10)), which does not hold them.")) }
                     } catch {
                         warnings.append(RunWarning(kind: "impactMapNotWritten", message: "The impact map could not be written to \(mapURL.path): \(error)"))
                     }
@@ -1144,7 +1177,9 @@ public final class RunSession {
         }
         if resumedCount > 0 { progress("\(resumedCount) results taken from the journal of the earlier run") }
         if executor.recheckedSurvivors > 0 {
-            progress("recheck of survivors: \(executor.recheckedSurvivors) mutants that survived the tests that reach them were run against the whole selection; detected there: \(executor.recheckedDetected)")
+            let notRepeated = executor.recheckFailuresNotRepeated > 0
+                ? "; failed there only in suites that do not reach them and passed when run again after a passing run without mutants (Survived): \(executor.recheckFailuresNotRepeated)" : ""
+            progress("recheck of survivors: \(executor.recheckedSurvivors) mutants that survived the tests that reach them were run against the whole selection; detected there: \(executor.recheckedDetected)" + notRepeated)
         }
 
         if !interrupted { try? journal.recordFinished() }
@@ -1376,12 +1411,81 @@ public final class RunSession {
         }
     }
 
-    /// The HEAD of the target repository and whether there are uncommitted changes.
-    static func commit(of root: URL) -> RunReport.Commit? {
-        guard let head = try? Subprocess.capture(["git", "-C", root.path, "rev-parse", "HEAD"], timeout: 60), head.status == 0,
-              let status = try? Subprocess.capture(["git", "-C", root.path, "status", "--porcelain"], timeout: 120), status.status == 0 else { return nil }
-        return RunReport.Commit(sha: head.output.trimmingCharacters(in: .whitespacesAndNewlines),
-                                dirty: !status.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    /// The HEAD of the target repository and whether there are uncommitted changes, with the paths of the changes that
+    /// count (relative to the top of the repository, as `git status` lists them: an untracked directory is one path, a
+    /// rename is `old -> new`). Changes to `configFiles` and under `ignoring` do not count (absolute paths; paths outside
+    /// the repository are left aside): the run reads its config file as its options, which the report records, and
+    /// `ignoring` is what the run writes (its work directory and output). Whether a config file has uncommitted changes is
+    /// recorded apart (`configChanged`): a checkout of the commit does not have them. Every other change counts, also
+    /// one to a file that does not look like part of the build (a Markdown file can be a resource that a test reads).
+    /// `environment`: added to git's (for the tests).
+    static func commit(of root: URL, ignoring: [String] = [], configFiles: [String] = [],
+                       environment: [String: String] = [:]) -> (commit: RunReport.Commit, changes: [String])? {
+        func git(_ arguments: [String], timeout: TimeInterval) -> String? {
+            // Pathspec magic (`:/`, `:(exclude)`) is read also when GIT_LITERAL_PATHSPECS is set in the environment;
+            // paths that are not ASCII are quoted (the output is read as UTF-8). Standard output alone: a warning of git
+            // on standard error is not a path
+            let command = ["/bin/sh", "-c", "exec \"$@\" 2>/dev/null", "sh", "git", "--no-literal-pathspecs", "-c", "core.quotepath=true",
+                           "-C", root.path] + arguments
+            guard let result = try? Subprocess.capture(command, environment: environment, timeout: timeout), result.status == 0 else { return nil }
+            return result.output
+        }
+        guard let head = git(["rev-parse", "HEAD"], timeout: 60),
+              let top = git(["rev-parse", "--show-toplevel"], timeout: 60)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return nil }
+        let topURL = URL(fileURLWithPath: top)
+        let configs = pathsInside(top: topURL, configFiles)
+        let excluded = Set(configs + pathsInside(top: topURL, ignoring)).sorted().map { ":(top,exclude,literal)" + $0 }
+        guard let status = git(["status", "--porcelain", "--", ":/"] + excluded, timeout: 120) else { return nil }
+        var configChanged: Bool?
+        if !configs.isEmpty {
+            guard let configStatus = git(["status", "--porcelain", "--"] + configs.map { ":(top,literal)" + $0 }, timeout: 120) else { return nil }
+            if !changedPaths(porcelain: configStatus).isEmpty { configChanged = true }
+        }
+        let changes = changedPaths(porcelain: status)
+        return (RunReport.Commit(sha: head.trimmingCharacters(in: .whitespacesAndNewlines), dirty: !changes.isEmpty, configChanged: configChanged), changes)
+    }
+
+    /// The paths of `paths` (absolute) that are inside the repository whose top is `top`, relative to it. A path is
+    /// taken with its directory's symbolic links resolved (as git lists a symbolic link: by its own path) and with all
+    /// of them resolved (the file it points to).
+    static func pathsInside(top: URL, _ paths: [String]) -> [String] {
+        let topPath = CanonicalPath.of(top)
+        var inside: Set<String> = []
+        for path in paths {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard url.path != "/" else { continue }
+            for form in [CanonicalPath.of(url.deletingLastPathComponent()) + "/" + url.lastPathComponent, CanonicalPath.of(url)]
+            where form.hasPrefix(topPath + "/") {
+                inside.insert(String(form.dropFirst(topPath.count + 1)))
+            }
+        }
+        return inside.sorted()
+    }
+
+    /// The paths of the lines of `git status --porcelain` (`commit(of:ignoring:configFiles:)`). A line that is not an
+    /// entry counts as one, to be safe.
+    static func changedPaths(porcelain: String) -> [String] {
+        porcelain.split(whereSeparator: \.isNewline).map { $0.count > 3 ? String($0.dropFirst(3)) : String($0) }
+    }
+
+    /// Up to three paths, and how many more there are.
+    static func listed(_ paths: [String]) -> String {
+        let shown = paths.prefix(3).joined(separator: ", ")
+        return paths.count > 3 ? "\(shown) and \(paths.count - 3) more" : shown
+    }
+
+    /// The config files of `commit(of:ignoring:configFiles:)`: the one that the run read, and the files of the config
+    /// file's names at the root (also the `xcmutate.config.json` that `init` removes when it writes `xcmutate.yml`).
+    var configPaths: [String] {
+        [config.configFile?.path].compactMap { $0 }
+            + [ConfigFile.yamlName, ConfigFile.yamlAlternativeName, ConfigFile.jsonName].map { config.root.appendingPathComponent($0).path }
+    }
+
+    /// The files that the run writes, whose changes do not make the working tree dirty (`commit(of:ignoring:configFiles:)`):
+    /// the work directory, the reports, `--progress-file`, `--history` and `--write-impact-map`.
+    var ownPaths: [String] {
+        [config.workDirectory.path, config.writeImpactMap?.path, config.progressFile?.path].compactMap { $0 } + config.fingerprintIgnoredPaths.sorted()
     }
 
     /// What the baseline shows of `--only-testing` and `--skip-testing` values that match no test (`TestFilterCheck`).
@@ -1526,6 +1630,17 @@ public final class RunSession {
         return String(format: "the runs without mutants took %.0f%% of the mutant phase: with one process per mutant, every run that does not pass is followed by one, so that state it left on the destination is not taken for a detection of the next mutant. With --shared-process these runs are made inside the test process (docs/speed.md).", controlSeconds / mutantPhaseSeconds * 100)
     }
 
+    /// The failures of a stopped run's message, one line `    <test>: <message>` each. The further lines of a message
+    /// (an assertion that prints a diff or an expanded macro) get six spaces before them, so that only the run's own
+    /// lines start after exactly four: `init` tells a failure from a line of a message by that when it cuts a long one.
+    static func failureLines<S: Sequence>(_ failures: S) -> String where S.Element == TestSummary.Failure {
+        failures.map { failure in
+            let lines = failure.message.split(separator: "\n", omittingEmptySubsequences: false)
+            let message = ([lines.first.map(String.init) ?? ""] + lines.dropFirst().map { $0.isEmpty ? "" : "      " + $0 }).joined(separator: "\n")
+            return "\n    \(failure.test): \(message)"
+        }.joined()
+    }
+
     static func formatDuration(_ seconds: Double) -> String {
         let total = Int(seconds.rounded())
         if total >= 3600 { return "\(total / 3600)h\(String(format: "%02d", (total % 3600) / 60))m" }
@@ -1548,15 +1663,35 @@ public final class RunSession {
     /// The message for a build that failed without a compiler error: what `xcodebuild` itself said, and, where the
     /// cause is a known one, what to do about it. (A guess such as "a script phase, linking or signing?" in place of
     /// the error line that is in the log sends the reader the wrong way.)
+    /// - Parameter removedBesidePackage: `--package`: the workspaces and projects that were removed from beside
+    ///   `Package.swift` in the copy. A scheme of theirs is not one of the package.
     static func buildFailureWithoutCompilerErrors(log: String, destination: String = "", destinationSource: String = "the command line",
-                                                  githubActions: Bool = false) -> String {
+                                                  githubActions: Bool = false, removedBesidePackage: [String] = []) -> String {
         let errors = buildErrorLines(inLog: log)
-        let shown = errors.suffix(5).map { "\n    " + String($0.prefix(400)) }.joined()
-        let hint = knownBuildCause(errors: errors, destination: destination, destinationSource: destinationSource, githubActions: githubActions).map { "\n  " + $0 } ?? ""
+        let macros = untrustedMacroLines(inLog: log)
+        let shown = shownErrorLines(errors, macros: macros).map { "\n    " + String($0.prefix(400)) }.joined()
+        var hint = knownBuildCause(errors: errors, destination: destination, destinationSource: destinationSource, githubActions: githubActions).map { "\n  " + $0 } ?? ""
+        if !removedBesidePackage.isEmpty, errors.contains(where: { $0.contains("does not contain a scheme named") }) {
+            let names = removedBesidePackage.joined(separator: ", ")
+            hint += "\n  With --package, \(ToolInfo.name) builds the package: it removed \(names) beside Package.swift from its copy, because xcodebuild would build those instead. `xcodebuild -list` in the checkout lists their schemes, not the package's. If the scheme is one of theirs, give --workspace or --project in place of --package (`package` in the config file); otherwise name a scheme of the package"
+        }
         if errors.isEmpty {
             return "build-for-testing failed and the log names no error (a script phase, linking or signing may have failed); see the end of the log"
         }
-        return "build-for-testing failed (no compiler error; nothing points to a mutant):\(shown)\(hint)"
+        let why = macros.isEmpty ? "no compiler error; nothing points to a mutant" : "package macros were not enabled; not caused by a mutant"
+        return "build-for-testing failed (\(why)):\(shown)\(hint)"
+    }
+
+    /// The five error lines that a message shows: the last ones of the log, or, when package macros were not allowed,
+    /// the lines about them first (the compiler's errors in the code that uses them follow from those).
+    static func shownErrorLines(_ errors: [String], macros: [String]) -> [String] {
+        macros.isEmpty ? Array(errors.suffix(5)) : Array((macros + errors.filter { !macros.contains($0) }).prefix(5))
+    }
+
+    /// The error lines of a build log that say that xcodebuild did not allow a package's macro ("Macro “…” from package
+    /// “…” must be enabled before it can be used"), each once.
+    static func untrustedMacroLines(inLog log: String) -> [String] {
+        buildErrorLines(inLog: log).filter { $0.contains("must be enabled before it can be used") && $0.contains("Macro") }
     }
 
     /// The lines of a build log that report an error (`xcodebuild: error:`, `error:`, `<file>: error: `), each once.
@@ -1569,14 +1704,21 @@ public final class RunSession {
         return errors
     }
 
-    /// What to do about a failed build whose error lines show a known cause (Xcode missing, an unknown scheme, packages
-    /// that could not be fetched, signing, a destination that names no device); nil when none is known.
-    static func knownBuildCause(errors: [String], destination: String, destinationSource: String, githubActions: Bool) -> String? {
+    /// What to do about a failed build whose error lines show a known cause (Xcode missing, an unknown scheme, package
+    /// macros that were not trusted, packages that could not be fetched, signing, a destination that names no device);
+    /// nil when none is known. `forInit` names init's way of passing an option, which init writes into `run`.
+    static func knownBuildCause(errors: [String], destination: String, destinationSource: String, githubActions: Bool, forInit: Bool = false) -> String? {
         let all = errors.joined(separator: "\n")
+        let macros = untrustedMacroLines(inLog: all)
         if all.contains("missing DEVELOPER_DIR") || all.contains("requires Xcode") || all.contains("unable to find utility \"xcodebuild\"") || all.contains("no developer tools were found") {
             return "Xcode was not found. \(ToolInfo.name) runs xcodebuild, so it needs the Xcode application (the Command Line Tools alone are not enough), selected with `sudo xcode-select -s /Applications/Xcode.app` or named in DEVELOPER_DIR. `xcode-select -p` shows what is selected."
         } else if all.contains("does not contain a scheme named") || all.contains("Scheme") && all.contains("is not currently configured") {
             return "Check --scheme. `xcodebuild -list` (in the package directory, or with -project / -workspace) shows the schemes; for a Swift package the scheme is the name of its one product, or <name>-Package when the package declares no product or several."
+        } else if !macros.isEmpty {
+            let how = forInit
+                ? "Give init --build-arg=-skipMacroValidation: it builds and runs its trials with it, and writes it into `run.buildArg`."
+                : "Pass --build-arg=-skipMacroValidation, or write `buildArg: -skipMacroValidation` into `run` of the config file."
+            return "xcodebuild refuses the macros of Swift packages that have not been trusted on this machine (in Xcode, with Trust & Enable). -skipMacroValidation builds them without that check, so it trusts every macro of the packages that the project depends on: use it for your own project's dependencies, as on a CI machine. " + how
         } else if all.contains("Could not resolve package dependencies") || all.contains("Authentication failed") || all.contains("could not read Username") {
             return "The Swift packages could not be fetched in the work copy. --package-cache <an existing SourcePackages directory> avoids fetching them again."
         } else if all.contains("requires a development team") || all.contains("No profiles for") || all.contains("Signing for") || all.contains("Code Signing Error") {
