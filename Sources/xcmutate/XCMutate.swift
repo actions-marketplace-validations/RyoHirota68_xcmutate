@@ -213,9 +213,11 @@ struct CommonOptions: ParsableArguments {
             do {
                 selection = try WorkCopyFiles.select(root: rootURL, patterns: try loadConfig(configURL).exclude ?? [])
             } catch let error as ValidationError {
+                // A failed git command, with git's own words: a refusal for the owner is said with its command
+                if let refusal = GitOwnership.refusal(at: rootURL.path) { throw ValidationError(refusal) }
                 throw error
             } catch {
-                throw ValidationError("\(rootURL.path) is not inside a git repository, so there is no list of tracked files to choose from. Name the Swift files as arguments.")
+                throw GitDiff.notInRepository(rootURL.path, "so there is no list of tracked files to choose from. Name the Swift files as arguments.")
             }
             if let packageDirectory { selection = selection.narrowed(to: packageDirectory) }
             files = selection.included.map { rootURL.appendingPathComponent($0).path }
@@ -622,6 +624,7 @@ enum GitDiff {
         // --since compares with a commit: outside a repository there is nothing to compare with. Said in those
         // words, not as the git command that failed
         guard let top = (try? git(["-C", root.path, "rev-parse", "--show-toplevel"]))?.trimmingCharacters(in: .whitespacesAndNewlines), !top.isEmpty else {
+            if let refusal = GitOwnership.refusal(at: root.path) { throw ValidationError("--since \(ref): \(refusal)") }
             throw ValidationError("--since \(ref): \(root.path) is not inside a git repository, so there is no commit to compare with. Leave --since out to mutate whole files (and name the files, since there is no list of tracked files either), or run `git init` and commit first.")
         }
         // Diff against the fork point (even if `origin/main` has moved ahead, lines you did not touch are not included)
@@ -670,6 +673,13 @@ enum GitDiff {
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw ValidationError("git \(arguments.joined(separator: " ")) failed with status \(process.terminationStatus)") }
         return data
+    }
+
+    /// "<path> is not inside a git repository, <rest>", unless git refuses the repository there for its owner: then
+    /// that cause and the command that marks the repository as safe, since naming files would not help.
+    static func notInRepository(_ path: String, _ rest: String) -> ValidationError {
+        if let refusal = GitOwnership.refusal(at: path) { return ValidationError(refusal) }
+        return ValidationError("\(path) is not inside a git repository, \(rest)")
     }
 
     static func git(_ arguments: [String], cwd: String? = nil) throws -> String {
@@ -1251,7 +1261,7 @@ struct Run: ParsableCommand {
             } catch {
                 // Without arguments the files are the ones that git knows: outside a repository there is no such list
                 guard (try? GitDiff.git(["-C", rootURL.path, "rev-parse", "--is-inside-work-tree"])) == nil else { throw error }
-                throw ValidationError("\(rootURL.path) is not inside a git repository, so there is no list of tracked files to choose from. Name the Swift files to mutate as arguments.")
+                throw GitDiff.notInRepository(rootURL.path, "so there is no list of tracked files to choose from. Name the Swift files to mutate as arguments.")
             }
             if let packageDirectory { selection = selection.narrowed(to: packageDirectory) }
             targetFiles = selection.included
@@ -1803,6 +1813,8 @@ struct InitCommand: ParsableCommand {
     var scheme: String?
     @Option(help: "Destination (default: macOS for a package, the booted iOS simulator for a project).")
     var destination: String?
+    @Option(help: "What builds and runs the tests, as with run: xcodebuild (the default on macOS), or swiftpm for a Swift package (the default on Linux, which has no xcodebuild). With swiftpm, init tries `run --runner swiftpm` and writes `runner: swiftpm`; on Linux it makes no trial of shared processes or --select-tests reach, which Linux does not have.")
+    var runner: TestRunner?
     @Option(help: "Config file to write (default: <root>/\(MutatorConfig.defaultName)). A path ending in .json is written as JSON, with the reasons under `_why`.")
     var config: String?
     @Argument(help: "Swift files (relative to the current directory) that the trials mutate: the sample is taken from them. Default: the files below --path, or below the current directory when it is inside the repository, else the whole repository.")
@@ -1815,7 +1827,7 @@ struct InitCommand: ParsableCommand {
     var packageCache: String?
     @Option(help: "Work directory for the trials, written into `run` for later runs. Default: the trials work in the temporary directory, and runs in their default work directory.")
     var workDir: String?
-    @Option(help: "Shell command run in the copy of the project before each trial's build, as with run (for files that git ignores, such as generated sources). Written into `run`.")
+    @Option(help: "Shell command run in a copy of the project before the discovery build and before each trial's build, as with run (for files that git ignores, such as generated sources); the discovery build then builds that copy instead of the checkout. Written into `run`.")
     var prepare: String?
     @Option(help: "Run only these tests in the trials (repeatable; as with run, for example a target or <target>/<class>). Written into `run`. Default: all, or the unit-test targets when the scheme has UI test targets.")
     var onlyTesting: [String] = []
@@ -1840,6 +1852,9 @@ struct InitCommand: ParsableCommand {
         } else {
             rootURL = cwd
         }
+        // The trials take their files from git: a repository that git refuses for its owner would make them fail
+        // for a reason that their output does not name
+        if let refusal = GitOwnership.refusal(at: rootURL.path) { throw ValidationError(refusal) }
         // Where init writes, and the JSON file of an earlier version that it moves there
         let targets: (target: URL, legacy: URL?)
         do {
@@ -1864,6 +1879,7 @@ struct InitCommand: ParsableCommand {
         options.package = package
         options.scheme = scheme
         options.destination = destination
+        options.runner = runner
         options.dryRun = dryRun
         options.yes = yes
         options.force = force
@@ -2093,21 +2109,41 @@ struct Clean: ParsableCommand {
 
 enum OperatorDeclarationSources {
     /// The Swift files tracked by git under root (plus files passed on the command line), as text.
-    static func sources(root: URL, extraFiles: [String]) -> [String] {
+    static func sources(root: URL, extraFiles: [String]) -> [String] { files(root: root, extraFiles: extraFiles).map(\.text) }
+
+    /// The same files with their paths.
+    static func files(root: URL, extraFiles: [String]) -> [(path: String, text: String)] {
         var paths = Set(extraFiles.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         if let listing = try? GitDiff.git(["-C", root.path, "ls-files", "-z", "-co", "--exclude-standard", "--", "*.swift"]) {
             for line in listing.split(separator: "\0") where !line.isEmpty {
                 paths.insert(root.appendingPathComponent(String(line)).standardizedFileURL.path)
             }
         }
-        return paths.sorted().compactMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+        return paths.sorted().compactMap { path in (try? String(contentsOfFile: path, encoding: .utf8)).map { (path, $0) } }
     }
 
     /// Collects what the generator needs from the other files of the project: operator declarations, the names of
-    /// functions that do not return, the names of result builder types, and members named as the methods of `collection-method`.
+    /// functions that do not return, the names of result builder types, members named as the methods of `collection-method`,
+    /// and the parameter lists that `argument-removal` matches calls with.
     static func apply(to options: inout GeneratorOptions, root: URL, extraFiles: [String]) {
-        let sources = sources(root: root, extraFiles: extraFiles)
+        let files = files(root: root, extraFiles: extraFiles)
+        let sources = files.map(\.text)
         options.extraOperatorDeclarations = OperatorDeclarations.extract(from: sources)
-        ProjectDeclarations.scan(sources: sources, memberNames: options.operators.contains(.collectionMethod)).apply(to: &options)
+        ProjectDeclarations.scan(sources: sources, memberNames: options.operators.contains(.collectionMethod),
+                                 parameterLists: options.operators.contains(.argumentRemoval),
+                                 testSources: options.operators.contains(.argumentRemoval) ? testSide(files, root: root) : [])
+            .apply(to: &options)
+    }
+
+    /// The indices of the files of the test side, as `FileSelector` tells them: a file that imports a test framework,
+    /// or one in a folder named like a test target that holds such a file.
+    static func testSide(_ files: [(path: String, text: String)], root: URL) -> Set<Int> {
+        let prefix = root.standardizedFileURL.path + "/"
+        let relative = files.map { $0.path.hasPrefix(prefix) ? String($0.path.dropFirst(prefix.count)) : $0.path }
+        let importing = Set(files.indices.filter { TestImports.importsTestFramework(files[$0].text) })
+        let directories = Set(importing.compactMap { FileSelector.conventionalTestDirectory(of: relative[$0]) })
+        return Set(files.indices.filter { index in
+            importing.contains(index) || FileSelector.conventionalTestDirectory(of: relative[index]).map(directories.contains) == true
+        })
     }
 }

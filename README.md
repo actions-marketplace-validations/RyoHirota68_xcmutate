@@ -67,7 +67,7 @@ brew install RyoHirota68/tap/xcmutate
 
 ### Set up a project with init
 
-`xcmutate init` tries the project and writes the options for later runs into a config file. For an app, boot a simulator first and leave it running; for a Swift package, run `xcmutate init` alone in the package directory. Add `--scheme <name>` when the project has more than one scheme.
+`xcmutate init` tries the project and writes the options for later runs into a config file. For an app, boot a simulator first and leave it running; for a Swift package, run `xcmutate init` alone in the package directory (on Linux it tests the package with SwiftPM). Add `--scheme <name>` when the project has more than one scheme.
 
 ```bash
 xcrun simctl boot "iPhone 17 Pro"    # a simulator from xcrun simctl list devices available
@@ -181,7 +181,7 @@ Muter is the better choice if you want a tool with a longer history, need UI tes
 | [Limitations](docs/limitations.md) | What is not supported, what has not been verified yet, and known issues |
 | [Reports](docs/reports.md) | Result kinds, scores, report formats, warnings, gates and exit codes |
 | [Configuration](docs/configuration.md) | The config file (`xcmutate.yml`), which files are mutated, disable comments |
-| [Operators](docs/operators.md) | The 30 mutation operators (19 on by default) and the rule behind the defaults |
+| [Operators](docs/operators.md) | The 31 mutation operators (19 on by default) and the rule behind the defaults |
 | [Speed](docs/speed.md) | Measurements, and what makes a run faster |
 | [Examples](docs/examples.md) | Nine pull requests on GitHub that show what the action gives: warnings, the pull-request comment, gates, an iOS app, Linux, shards |
 | [CI](docs/ci.md) | The GitHub Action, example workflows, a shell script, time budgets |
