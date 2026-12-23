@@ -11,13 +11,26 @@ import Testing
         ]))
     }
 
-    /// A process that runs until it is terminated: the owner of a slot.
+    /// A process that runs until it is stopped (`stop`): the owner of a slot. Its output goes nowhere: a process that
+    /// kept the test process's output open would keep `swift test` waiting until it ended.
     static func owner() throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sleep")
         process.arguments = ["600"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
         return process
+    }
+
+    /// Stops owners and waits for them to end. With SIGKILL: in the Linux jobs of CI, SIGTERM (`terminate()`) did not
+    /// stop them, and each test waited until its `sleep` ended (`Process` does not reset the signal actions and mask
+    /// that a child takes over from the test process, as `Subprocess` does).
+    static func stop(_ processes: Process...) {
+        for process in processes {
+            kill(process.processIdentifier, SIGKILL)
+            process.waitUntilExit()
+        }
     }
 
     /// The PID of a process that has ended.
@@ -37,7 +50,7 @@ import Testing
         try withTemporaryDirectory { directory in
             let prefix = directory.appendingPathComponent("lock")
             let a = try Self.owner(), b = try Self.owner()
-            defer { a.terminate(); b.terminate() }
+            defer { Self.stop(a, b) }
             let first = try Self.run(prefix, ["acquire", "PR 1 fixture", "--no-wait", "--pid", "\(a.processIdentifier)"])
             #expect(first.status == 0 && first.output == prefix.path + "\n", "\(first.output)")
             let lines = Self.owner(of: prefix.path).split(separator: "\n")
@@ -60,7 +73,7 @@ import Testing
         try withTemporaryDirectory { directory in
             let prefix = directory.appendingPathComponent("lock")
             let a = try Self.owner(), b = try Self.owner()
-            defer { a.terminate(); b.terminate() }
+            defer { Self.stop(a, b) }
             let high = try Self.run(prefix, ["acquire", "x", "--no-wait", "--pid", "\(a.processIdentifier)"], maxLoad: "-1")
             #expect(high.status == 1 && high.output.contains("load average"), "\(high.output)")
             #expect(!FileManager.default.fileExists(atPath: prefix.path))
@@ -86,7 +99,7 @@ import Testing
             #expect(status.output.contains("\(prefix.path)2: free (owner ended): crashed"), "\(status.output)")
 
             let a = try Self.owner()
-            defer { a.terminate() }
+            defer { Self.stop(a) }
             let taken = try Self.run(prefix, ["acquire", "next", "--no-wait", "--pid", "\(a.processIdentifier)"])
             #expect(taken.status == 0 && taken.output == prefix.path + "2\n", "\(taken.output)")
             #expect(Self.owner(of: prefix.path + "2").hasPrefix("next "))
@@ -98,7 +111,7 @@ import Testing
         try withTemporaryDirectory { directory in
             let prefix = directory.appendingPathComponent("lock")
             let a = try Self.owner(), b = try Self.owner()
-            defer { a.terminate(); b.terminate() }
+            defer { Self.stop(a, b) }
             _ = try Self.run(prefix, ["acquire", "a", "--no-wait", "--pid", "\(a.processIdentifier)"])
             _ = try Self.run(prefix, ["acquire", "b", "--no-wait", "--pid", "\(b.processIdentifier)"])
             let released = try Self.run(prefix, ["release", "--pid", "\(b.processIdentifier)"])
@@ -150,6 +163,8 @@ import Testing
 @Suite struct MergeWhenReadyTests {
     static let script = repositoryRoot.appendingPathComponent("scripts/merge-when-ready.py").path
     static let sha = "0123456789abcdef0123456789abcdef01234567"
+    static let pushed = "fedcba9876543210fedcba9876543210fedcba98"
+    static let previous = "1111111111111111111111111111111111111111"
 
     static let fakeGH = #"""
     #!/usr/bin/python3
@@ -168,8 +183,15 @@ import Testing
     if args[:2] == ["pr", "view"]:
         if "head_after_merge" in state and any(call[:2] == ["pr", "merge"] for call in calls):
             out(dict(state["pr"], headRefOid=state["head_after_merge"]))
+        if "heads" in state:    # one head per poll, the last one repeated
+            out(dict(state["pr"], headRefOid=state["heads"][min(polls, len(state["heads"])) - 1]))
         out(state["pr"])
     if args[:2] == ["pr", "merge"]:
+        if "merge_results" in state:    # one [status, stderr] per call, the last one repeated
+            merges = sum(1 for call in calls if call[:2] == ["pr", "merge"])
+            status, stderr = state["merge_results"][min(merges, len(state["merge_results"])) - 1]
+            print(stderr, file=sys.stderr)
+            sys.exit(status)
         print(state.get("merge_stderr", ""), file=sys.stderr)
         sys.exit(state.get("merge_status", 0))
     if args[:2] == ["run", "view"]:
@@ -186,6 +208,18 @@ import Testing
             if "required" not in state:
                 print("HTTP 404", file=sys.stderr); sys.exit(1)
             out({"contexts": state["required"], "checks": [{"context": name} for name in state["required"]]})
+        match = re.search(r"/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)", path)
+        if match:    # the status of the second commit against the first, by the first; unknown ones are not found
+            status = state.get("compare", {}).get(match.group(1))
+            if status is None:
+                print("HTTP 404: Not Found", file=sys.stderr); sys.exit(1)
+            if status == "error":
+                print("HTTP 502: Bad Gateway", file=sys.stderr); sys.exit(1)
+            out({"status": status})
+        if "/git/ref/heads/" in path:    # the branch on GitHub, when the state names its commit
+            if path != "repos/owner/repo/git/ref/heads/fix" or "branch_head" not in state:
+                print("HTTP 404: Not Found", file=sys.stderr); sys.exit(1)
+            out({"ref": "refs/heads/fix", "object": {"sha": state["branch_head"], "type": "commit"}})
         match = re.search(r"/check-runs/(\d+)/annotations$", path)
         if match:
             out(state.get("annotations", {}).get(match.group(1), []))
@@ -215,11 +249,13 @@ import Testing
 
     static func pullRequest(_ changes: [String: Any] = [:]) -> [String: Any] {
         ["state": "OPEN", "isDraft": false, "mergeable": "MERGEABLE", "headRefOid": sha, "baseRefName": "main",
-         "url": "https://github.com/owner/repo/pull/5"].merging(changes) { $1 }
+         "url": "https://github.com/owner/repo/pull/5", "headRefName": "fix", "headRepository": ["name": "repo"],
+         "headRepositoryOwner": ["login": "owner"]].merging(changes) { $1 }
     }
 
-    /// Runs the script once (or polling with no pause) against `state`; returns its result and the calls to gh.
-    static func run(_ state: [String: Any], _ options: [String] = ["--once"]) throws -> (status: Int32, output: String, calls: [[String]]) {
+    /// Runs the script once (or polling with no pause) against `state`, for the commit `head`; returns its result and
+    /// the calls to gh.
+    static func run(_ state: [String: Any], _ options: [String] = ["--once"], head: String? = sha) throws -> (status: Int32, output: String, calls: [[String]]) {
         try withTemporaryDirectory { directory in
             let gh = directory.appendingPathComponent("gh")
             try fakeGH.write(to: gh, atomically: true, encoding: .utf8)
@@ -227,7 +263,7 @@ import Testing
             let statePath = directory.appendingPathComponent("state.json")
             try JSONSerialization.data(withJSONObject: state).write(to: statePath)
             let log = directory.appendingPathComponent("calls.log")
-            let result = try #require(runProcess("/usr/bin/python3", [script, "5"] + options, environment: [
+            let result = try #require(runProcess("/usr/bin/python3", [script, "5"] + (head.map { ["--head", $0] } ?? []) + options, environment: [
                 "MERGE_WHEN_READY_GH": gh.path, "FAKE_GH_STATE": statePath.path, "FAKE_GH_LOG": log.path,
             ]))
             let calls = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").compactMap {
@@ -330,6 +366,30 @@ import Testing
         #expect(Self.merges(polling.calls).count == 4)
     }
 
+    /// "Base branch was modified": another pull request was merged a moment before. It looks again at the next poll and
+    /// merges then; a refusal that keeps coming stops it after a few polls. With --once it stops at once, as for the
+    /// branch policy, and says to run it again.
+    @Test func looksAgainWhenTheBaseBranchWasModified() throws {
+        let modified = "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)"
+        let state: [String: Any] = ["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed]
+
+        let once = try Self.run(state.merging(["merge_status": 1, "merge_stderr": modified]) { $1 })
+        #expect(once.status == 1, "\(once.output)")
+        #expect(once.output.contains("main was modified while merging; run the script again in a minute"), "\(once.output)")
+        #expect(Self.merges(once.calls).count == 1)
+
+        let merged = try Self.run(state.merging(["merge_results": [[1, modified], [0, ""]]]) { $1 }, ["--interval", "0"])
+        #expect(merged.status == 0, "\(merged.output)")
+        #expect(merged.output.contains("main was modified while merging (1 of 3); looking again"), "\(merged.output)")
+        #expect(Self.merges(merged.calls).count == 2)
+        #expect(merged.calls.filter { $0.starts(with: ["pr", "view"]) }.count >= 2)
+
+        let stuck = try Self.run(state.merging(["merge_status": 1, "merge_stderr": modified]) { $1 }, ["--interval", "0"])
+        #expect(stuck.status == 1 && stuck.output.contains("stopped: #5: gh pr merge refused: \(modified)"), "\(stuck.output)")
+        #expect(stuck.output.contains("(3 of 3)"), "\(stuck.output)")
+        #expect(Self.merges(stuck.calls).count == 4)
+    }
+
     @Test(arguments: [("unit-tests", "failure"), ("linux (swift 6.3)", "failure"), ("linux (swift 6.4)", "cancelled"),
                       ("unit-tests", "timed_out")])
     func stopsWhenACheckFailed(name: String, conclusion: String) throws {
@@ -363,12 +423,151 @@ import Testing
         #expect(Self.merges(result.calls).count == 1)
     }
 
-    /// A push between the last poll and the merge: the merge names the checked commit and is refused; it waits again.
-    @Test func waitsAgainWhenACommitWasPushedBeforeTheMerge() throws {
+    /// A push between the last poll and the merge: the merge names the checked commit and is refused, and the script
+    /// stops with both commits instead of following the new head (#254).
+    @Test func stopsWhenACommitWasPushedDuringTheMerge() throws {
+        for options in [["--once"], ["--interval", "0"]] {
+            let result = try Self.run(["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed,
+                                       "merge_results": [[1, "GraphQL: Head branch was modified."], [0, ""]],
+                                       "head_after_merge": Self.pushed], options)
+            #expect(result.status == 1, "\(result.output)")
+            #expect(result.output.contains("stopped: #5: its head is \(Self.pushed), not \(Self.sha)"), "\(result.output)")
+            #expect(Self.merges(result.calls).count == 1)
+            #expect(Self.merges(result.calls).allSatisfy { $0.last == Self.sha })
+        }
+    }
+
+    /// The merge is bound to the commit given with --head (#254): a different head when the script starts, or a push
+    /// while it waits, stops it with both SHAs even when every required check passed on the new head; a later poll never
+    /// merges the new head with the decision made for the old one.
+    @Test func mergesOnlyTheGivenHead() throws {
+        let state: [String: Any] = ["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed]
+        for options in [["--once"], ["--interval", "0"]] {
+            let start = try Self.run(state, options, head: Self.pushed)
+            #expect(start.status == 1, "\(start.output)")
+            #expect(start.output.contains("its head is \(Self.sha), not \(Self.pushed), the commit given with --head"),
+                    "\(start.output)")
+            #expect(start.output.contains("If 0123456789ab was pushed after the decision to merge"), "\(start.output)")
+            #expect(start.output.contains("If fedcba987654 is not pushed yet, push it"), "\(start.output)")
+            #expect(start.output.contains("start the script again with --head \(Self.sha)"), "\(start.output)")
+            #expect(Self.merges(start.calls).isEmpty)
+            #expect(!start.calls.contains { call in
+                call.first == "api" && !["/compare/", "/git/ref/"].contains { call.last?.contains($0) == true }
+            })
+
+            let same = try Self.run(state, options)
+            #expect(same.status == 0, "\(same.output)")
+            #expect(Self.merges(same.calls).only?.last == Self.sha)
+        }
+
+        let running = [Self.checkRun(1, "linux (swift 6.3)", "in_progress"), Self.checkRun(2, "linux (swift 6.4)", "queued")]
+        let pushed = try Self.run(state.merging(["heads": [Self.sha, Self.pushed],
+                                                 "check_runs": [running, Self.linuxPassed]]) { $1 }, ["--interval", "0"])
+        #expect(pushed.status == 1, "\(pushed.output)")
+        #expect(pushed.output.contains("waiting for linux (swift 6.3) in progress"), "\(pushed.output)")
+        #expect(pushed.output.contains("stopped: #5: its head is \(Self.pushed), not \(Self.sha)"), "\(pushed.output)")
+        #expect(Self.merges(pushed.calls).isEmpty)
+    }
+
+    /// Started right after a push, GitHub can still report the previous head (#280): while that head is an ancestor of
+    /// --head, the script reads the pull request again and merges --head once it is the head.
+    @Test func waitsForAPushToReachThePullRequest() throws {
+        let state: [String: Any] = ["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed,
+                                    "heads": [Self.previous, Self.previous, Self.sha], "compare": [Self.previous: "ahead"]]
+        for options in [["--once"], ["--interval", "0"]] {
+            let result = try Self.run(state, options + ["--head-poll", "0"])
+            #expect(result.status == 0, "\(result.output)")
+            #expect(result.output.contains("its head is still 111111111111, not 0123456789ab; waiting for the push"),
+                    "\(result.output)")
+            #expect(result.calls.filter { $0.starts(with: ["pr", "view"]) }.count == 3)
+            #expect(result.calls.filter { $0.last?.contains("/compare/\(Self.previous)...\(Self.sha)") == true }.count == 1)
+            #expect(Self.merges(result.calls).only?.last == Self.sha)
+        }
+    }
+
+    /// The wait is bounded: when the head stays an ancestor of --head for --head-wait seconds, the script stops and
+    /// merges nothing.
+    @Test func stopsWhenThePushDoesNotArrive() throws {
+        let result = try Self.run(["pr": Self.pullRequest(["headRefOid": Self.previous]), "required": Self.required,
+                                   "check_runs": Self.linuxPassed, "compare": [Self.previous: "ahead"]],
+                                  ["--once", "--head-poll", "0.05", "--head-wait", "0.3"])
+        #expect(result.status == 1, "\(result.output)")
+        #expect(result.output.contains("its head is still \(Self.previous), not \(Self.sha)"), "\(result.output)")
+        #expect(result.output.contains("after waiting 0.3 seconds"), "\(result.output)")
+        #expect(result.calls.filter { $0.starts(with: ["pr", "view"]) }.count > 1)
+        #expect(Self.merges(result.calls).isEmpty)
+    }
+
+    /// After a rebase and a force-push, the previous head is not an ancestor of --head, but the branch on GitHub
+    /// already points at --head: the script waits for the pull request to catch up, and merges only --head.
+    @Test func waitsForAForcePushToReachThePullRequest() throws {
         let result = try Self.run(["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed,
-                                   "merge_status": 1, "head_after_merge": "fedcba9876543210"])
-        #expect(result.status == 3, "\(result.output)")
-        #expect(result.output.contains("fedcba98 was pushed after 01234567"), "\(result.output)")
+                                   "heads": [Self.previous, Self.sha], "compare": [Self.previous: "diverged"],
+                                   "branch_head": Self.sha], ["--once", "--head-poll", "0"])
+        #expect(result.status == 0, "\(result.output)")
+        #expect(result.output.contains("waiting for the push"), "\(result.output)")
+        #expect(result.calls.contains { $0.last == "repos/owner/repo/git/ref/heads/fix" })
+        #expect(Self.merges(result.calls).only?.last == Self.sha)
+    }
+
+    /// A compare that fails for a passing reason (a 5xx, the rate limit) is not taken as "not an ancestor": the poll
+    /// fails, is tried again, and nothing is merged or stopped on a guess.
+    @Test func triesAFailedCompareAgain() throws {
+        let state: [String: Any] = ["pr": Self.pullRequest(["headRefOid": Self.previous]), "required": Self.required,
+                                    "check_runs": Self.linuxPassed, "compare": [Self.previous: "error"]]
+        let once = try Self.run(state, ["--head-poll", "0"] + ["--once"])
+        #expect(once.status == 1, "\(once.output)")
+        #expect(once.output.contains("could not read #5") && once.output.contains("HTTP 502"), "\(once.output)")
+        #expect(!once.output.contains("its head is"), "\(once.output)")
+        let polling = try Self.run(state, ["--head-poll", "0", "--interval", "0"])
+        #expect(polling.output.contains("five polls in a row failed"), "\(polling.output)")
+        #expect(polling.calls.filter { $0.last?.contains("/compare/") == true }.count == 5)
+        #expect(Self.merges(polling.calls).isEmpty)
+    }
+
+    /// A head that is not an ancestor of --head, while the branch on GitHub does not point at --head (another push, or
+    /// --head not pushed), stops the script at once, without waiting, as before (#254); so does one that replaces the
+    /// old head while it waits.
+    @Test(arguments: [("diverged", nil), ("behind", nil), (nil, nil), ("diverged", pushed)] as [(String?, String?)])
+    func stopsAtOnceWhenTheHeadIsNotAnAncestor(status: String?, branch: String?) throws {
+        var state: [String: Any] = ["pr": Self.pullRequest(["headRefOid": Self.previous]), "required": Self.required,
+                                    "check_runs": Self.linuxPassed, "compare": status.map { [Self.previous: $0] } ?? [:]]
+        state["branch_head"] = branch
+        let result = try Self.run(state, ["--interval", "0", "--head-poll", "0", "--head-wait", "60"])
+        #expect(result.status == 1, "\(result.output)")
+        #expect(result.output.contains("stopped: #5: its head is \(Self.previous), not \(Self.sha)"), "\(result.output)")
+        #expect(!result.output.contains("waiting for the push"), "\(result.output)")
+        #expect(result.calls.filter { $0.starts(with: ["pr", "view"]) }.count == 1)
+        #expect(Self.merges(result.calls).isEmpty)
+    }
+
+    @Test func stopsWhenAnotherCommitReplacesTheAncestorWhileWaiting() throws {
+        let result = try Self.run(["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed,
+                                   "heads": [Self.previous, Self.pushed, Self.sha], "compare": [Self.previous: "ahead"]],
+                                  ["--interval", "0", "--head-poll", "0", "--head-wait", "60"])
+        #expect(result.status == 1, "\(result.output)")
+        #expect(result.output.contains("stopped: #5: its head is \(Self.pushed), not \(Self.sha)"), "\(result.output)")
+        #expect(result.calls.filter { $0.starts(with: ["pr", "view"]) }.count == 2)
+        #expect(Self.merges(result.calls).isEmpty)
+    }
+
+    /// --head is required and must be a full SHA: an abbreviated one could name another commit later. Upper case
+    /// letters are taken as the same SHA.
+    @Test func takesAHeadInUpperCase() throws {
+        let result = try Self.run(["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed],
+                                  head: Self.sha.uppercased())
+        #expect(result.status == 0, "\(result.output)")
+        #expect(Self.merges(result.calls).only?.last == Self.sha)
+    }
+
+    /// --head is required and must be a full SHA: an abbreviated one could name another commit later.
+    @Test(arguments: [nil, "01234567", "main", "0123456789ABCDEF0123456789ABCDEF0123456Z", sha + "0"] as [String?])
+    func refusesAMissingOrShortHead(head: String?) throws {
+        let result = try Self.run(["pr": Self.pullRequest(), "required": Self.required, "check_runs": Self.linuxPassed],
+                                  head: head)
+        #expect(result.status == 2, "\(result.output)")
+        #expect(result.output.contains("--head"), "\(result.output)")
+        #expect(result.calls.isEmpty)
     }
 
     /// Jobs of two workflows can have the same name: a failure of one is not hidden by the other's success.
@@ -412,8 +611,15 @@ import Testing
         }
     }
 
+    /// Merged already: done when it was the commit given with --head; another commit merged by someone else is not
+    /// reported as the merge that was asked for.
     @Test func aMergedPullRequestIsDone() throws {
         let result = try Self.run(["pr": Self.pullRequest(["state": "MERGED"]), "check_runs": []])
         #expect(result.status == 0 && result.output.contains("#5 is merged"), "\(result.output)")
+
+        let other = try Self.run(["pr": Self.pullRequest(["state": "MERGED"]), "check_runs": []], head: Self.pushed)
+        #expect(other.status == 1, "\(other.output)")
+        #expect(other.output.contains("#5 was merged by someone else at \(Self.sha), not at \(Self.pushed)"), "\(other.output)")
+        #expect(Self.merges(other.calls).isEmpty)
     }
 }

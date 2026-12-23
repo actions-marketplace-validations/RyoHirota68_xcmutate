@@ -4,6 +4,11 @@
     scripts/run-checks.py [--udid <UDID>] <check>...      # e.g. scripts/run-checks.py $(scripts/checks-for-change.py --names)
     scripts/run-checks.py --list                          # the names it knows
     scripts/run-checks.py --plan <jobs> <check>...        # how .github/workflows/checks.yml spreads them over jobs (JSON)
+    scripts/run-checks.py --plan auto <check>...          # the same, with the number of jobs chosen from the estimates
+
+--plan prints the groups as JSON on standard output and, on standard error, the estimated minutes of the plans with 1
+to 3 jobs, the reason for the number of jobs and a warning for a job that may not end within its time limit.
+--minutes <check>=<N> replaces the estimate of a check for the plan, e.g. self-mutation over many changed lines.
 
 The names are those of scripts/checks-for-change.py. The tool is built once and its executable copied, so a build
 during a long check does not replace it. Checks that need a simulator share one: the one given with --udid, or one
@@ -20,9 +25,9 @@ a GitHub runner.
 """
 
 import argparse
-import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -65,6 +70,7 @@ CHECKS = {
     "compare-reports": (dict(command=None), 1),
     "reuse": (dict(command=["scripts/verify-reuse.sh", "{udid}"], simulator=True, xcodegen=True), 30),
     "swiftpm-runner": (dict(command=["scripts/verify-swiftpm-runner.sh"]), 15),
+    "agent-report": (dict(command=["scripts/verify-agent-report.sh"]), 5),
     "time-limit": (dict(command=["scripts/verify-time-limit.sh"]), 15),
     "impact": (dict(command=["scripts/verify-impact.sh"]), 10),
     "test-scope": (dict(command=["scripts/verify-test-scope.sh"]), 5),
@@ -188,13 +194,24 @@ def run_self_mutation(base, env, log):
     return result(status, note)
 
 
+# A job of .github/workflows/checks.yml stops after JOB_TIMEOUT_MINUTES; the checkout, Xcode, XcodeGen, the build of
+# the tool and the simulator take some of them, so a group fits when its estimate is at most FIT_MINUTES.
+# `--plan auto` takes the fewest jobs, up to MAX_JOBS, whose longest group is within CLOSE_MINUTES of the shortest:
+# macOS jobs of an account run at most five at a time, shared with every pull request, and a job more often waits
+# for a runner longer than the few minutes it would save.
+JOB_TIMEOUT_MINUTES = 350
+FIT_MINUTES = 300
+CLOSE_MINUTES = 15
+MAX_JOBS = 3
+
 # Pairs that compare-reports compares: (one process per mutant, --shared-process); they stay in one job
 PAIRS = [("fixture-one-process", "fixture"), ("fixture-units", "fixture-units-shared"), ("muter", "muter-shared")]
 
 
-def plan(jobs, names):
+def plan(jobs, names, minutes=None):
     """Groups of checks, at most `jobs`, each with about the same minutes. The two checks of a pair, and
-    compare-reports with them, stay in one group."""
+    compare-reports with them, stay in one group. `minutes` replaces the estimates of CHECKS for the checks it names."""
+    estimate = {n: CHECKS[n][1] for n in CHECKS} | (minutes or {})
     units_of_work = []
     left = [n for n in names if n != "compare-reports"]
     for a, b in PAIRS:
@@ -206,10 +223,10 @@ def plan(jobs, names):
     units_of_work += [[n] for n in left]
     if "compare-reports" in names and not any("compare-reports" in u for u in units_of_work):
         units_of_work.append(["compare-reports"])
-    units_of_work.sort(key=lambda u: -sum(CHECKS[n][1] for n in u))
+    units_of_work.sort(key=lambda u: -sum(estimate[n] for n in u))
     groups = [[] for _ in range(max(1, min(jobs, len(units_of_work))))]
     for u in units_of_work:
-        min(groups, key=lambda g: sum(CHECKS[n][1] for n in g)).extend(u)
+        min(groups, key=lambda g: sum(estimate[n] for n in g)).extend(u)
     order = list(CHECKS)
     result = []
     for g in groups:
@@ -217,8 +234,74 @@ def plan(jobs, names):
         result.append({"checks": " ".join(g),
                        "label": ", ".join(g) if len(", ".join(g)) <= 60 else f"{g[0]} and {len(g) - 1} more",
                        "xcodegen": any(CHECKS[n][0].get("xcodegen") for n in g),
-                       "minutes": sum(CHECKS[n][1] for n in g)})
+                       "minutes": sum(estimate[n] for n in g)})
+    planned = {n for g in result for n in g["checks"].split()}
+    assert planned == set(names), f"the plan lost {sorted(set(names) - planned)}"
     return result
+
+
+def longest(groups):
+    return max(g["minutes"] for g in groups)
+
+
+def choose_jobs(names, minutes=None):
+    """The number of jobs for `--plan auto`, the plans of 1 to MAX_JOBS jobs (fewer when there are fewer units of
+    work to spread) and the reason for the choice. It takes the fewest jobs whose longest group is within CLOSE_MINUTES
+    of the shortest longest group among the plans whose groups all fit (FIT_MINUTES); when none fits, among all."""
+    candidates = {}
+    for jobs in range(1, MAX_JOBS + 1):
+        groups = plan(jobs, names, minutes)
+        if len(groups) < jobs:
+            break   # no more to spread
+        candidates[jobs] = groups
+    fitting = [n for n in candidates if longest(candidates[n]) <= FIT_MINUTES]
+    pool = fitting or list(candidates)
+    best = min(pool, key=lambda n: (longest(candidates[n]), n))
+    chosen = min(n for n in pool if longest(candidates[n]) <= longest(candidates[best]) + CLOSE_MINUTES)
+    if len(candidates) == 1:
+        reason = "the checks cannot be spread over more jobs (a pair and compare-reports stay together)"
+    elif chosen == best:
+        reason = (f"no plan with fewer jobs comes within {CLOSE_MINUTES} min of its {longest(candidates[best])} min"
+                  if chosen > 1 else f"more jobs would not save more than {CLOSE_MINUTES} min")
+    else:
+        more = best - chosen
+        reason = (f"within {CLOSE_MINUTES} min of the shortest, {longest(candidates[best])} min with {best} jobs, "
+                  f"which would take {more} more macOS runner{'s' if more > 1 else ''}")
+    if not fitting:
+        reason += f"; no plan fits {FIT_MINUTES} min, so the shortest was taken"
+    return chosen, candidates, reason
+
+
+def describe_plan(groups, candidates, reason, given, minutes=None):
+    """Lines that say why the plan has its jobs and what each runs, with warnings for a group that may not end within
+    the time limit of its job."""
+    warn = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "warning: "
+    estimate = {n: CHECKS[n][1] for n in CHECKS} | (minutes or {})
+    lines = ["plan: the longest job takes about " + "; ".join(
+        f"{longest(g)} min with {n} job{'s' if n > 1 else ''}" for n, g in candidates.items())
+        + " (estimates of the checks alone; the wait for a runner and the setup come on top)"]
+    jobs = len(groups)
+    if given is None:
+        lines.append(f"plan: {jobs} job{'s' if jobs > 1 else ''}: {reason}")
+    else:
+        lines.append(f"plan: {jobs} job{'s' if jobs > 1 else ''}, as given" + (f" ({given} asked for)" if given != jobs else ""))
+    for i, g in enumerate(groups):
+        lines.append(f"job {i + 1}: {g['checks']} (about {g['minutes']} min)")
+    for i, g in enumerate(groups):
+        if g["minutes"] <= FIT_MINUTES:
+            continue
+        message = (f"job {i + 1} needs about {g['minutes']} min, more than the {FIT_MINUTES} that leave room for its "
+                   f"setup in the {JOB_TIMEOUT_MINUTES} min of a job")
+        alone = [n for n in g["checks"].split() if estimate[n] > FIT_MINUTES]
+        if alone:
+            message += (f": {', '.join(alone)} alone is estimated above that; leave it out and run it on a Mac, or in"
+                        " parts (docs/development/releasing.md)")
+        elif given is not None and any(longest(c) <= FIT_MINUTES for c in candidates.values()):
+            message += ": run again with jobs auto"
+        else:
+            message += f": even {max(candidates)} jobs do not fit; leave the longest checks out and run them on a Mac"
+        lines.append(warn + message)
+    return lines
 
 
 def last_result_line(log):
@@ -259,41 +342,134 @@ def muter_status(name, status):
     return 0, f"{len(lines)} summary lines, none UNEXPECTED (regression snapshots: see {name}/summary.txt)"
 
 
-def is_run_report(path):
-    """A JSON report of xcmutate run (compare-reports.py reads its results), not another JSON file of a check."""
+def read_run_report(path):
+    """None if `path` is a JSON report of xcmutate run (compare-reports.py reads its results), else why it is not."""
     try:
         with open(path, encoding="utf-8") as f:
-            return isinstance(json.load(f).get("results"), list)
-    except (OSError, ValueError, AttributeError):
-        return False
+            report = json.load(f)
+    except FileNotFoundError:
+        return "missing"
+    except OSError as error:
+        return f"unreadable ({error.strerror or error})"
+    except ValueError as error:
+        return f"unreadable (not JSON: {error})"
+    if not isinstance(report, dict) or not isinstance(report.get("results"), list):
+        return "malformed (not a report of xcmutate run: no list of results)"
+    return None
 
 
-def compare_reports(log, ran):
-    """compare-reports.py on each pair whose two reports this invocation wrote (`ran`: the checks that ran)."""
-    found, status = 0, 0
+MUTER_SCRIPT = os.path.join(REPO, "scripts", "verify-muter-fixtures.sh")
+BASELINE_FAILED = 6   # ExitCodes.baselineFailed: the run stops before any mutant and writes no report
+MUTER_MODES = {"muter": "one process per mutant", "muter-shared": "--shared-process"}
+
+
+def muter_cases(script=MUTER_SCRIPT):
+    """The reports that verify-muter-fixtures.sh writes, read from the script itself: (case, expected exit or None,
+    optional). A case is `run_project <case> <exit>` or a literal `--json-output "$REPORTS/<case>.json"`; it is
+    optional when the script can skip it (a line `note "<case>: skipped`). Its other JSON files (examples.json,
+    <case>-compare.json) are not reports of xcmutate run."""
+    with open(script, encoding="utf-8") as f:
+        text = f.read()
+    cases = {}
+    for name, code in re.findall(r"^\s*run_project\s+([\w.-]+)\s+(\d+)\b", text, re.MULTILINE):
+        cases.setdefault(name, int(code))
+    for name in re.findall(r'--json-output\s+"\$REPORTS/([\w.-]+)\.json"', text):
+        cases.setdefault(name, None)
+    skippable = set(re.findall(r'note\s+"([\w.-]+): skipped', text))
+    return [(name, code, name in skippable) for name, code in cases.items()]
+
+
+def muter_summary(reports, side):
+    """The lines of a side's summary.txt by case: {case: line}, or None when it cannot be read."""
+    try:
+        with open(os.path.join(reports, side, "summary.txt"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, ValueError):   # ValueError: not UTF-8
+        return None
+    return {m.group(1): line for line in lines if (m := re.match(r"([\w.-]+): ", line))}
+
+
+def muter_pairs(reports, script=MUTER_SCRIPT):
+    """The pairs of Muter's reports to compare and the problems that stop the comparison: (pairs, problems, notes).
+    Every case that the script schedules must have a report on both sides, unless both summaries say that it was
+    skipped or it is expected to fail its baseline."""
+    cases = muter_cases(script)
+    if not cases:
+        return [], [f"no case found in {os.path.relpath(script, REPO)} (did its run_project lines change?)"], []
+    summaries = {side: muter_summary(reports, side) for side in MUTER_MODES}
+    pairs, problems, notes = [], [], []
+    for side, summary in summaries.items():
+        if summary is None:
+            problems.append(f"{side}/summary.txt ({MUTER_MODES[side]}): missing or unreadable")
+    for name, code, optional in cases:
+        skipped = {side: optional and summary is not None and summary.get(name, "").startswith(f"{name}: skipped")
+                   for side, summary in summaries.items()}
+        if all(skipped.values()):
+            notes.append(f"{name}: skipped on both sides ({summaries['muter'][name][len(name) + 2:]})")
+            continue
+        if code == BASELINE_FAILED:
+            notes.append(f"{name}: no report expected (its tests fail without any mutant, exit {code})")
+            continue
+        found = []
+        for side, mode in MUTER_MODES.items():
+            path = os.path.join(reports, side, f"{name}.json")
+            if skipped[side]:
+                problems.append(f"{side}/{name}.json ({mode}): skipped there but run on the other side")
+            elif (why := read_run_report(path)) is not None:
+                problems.append(f"{side}/{name}.json ({mode}): {why}")
+            else:
+                found.append(path)
+        if len(found) == 2:
+            pairs.append(tuple(found))
+    return pairs, problems, notes
+
+
+def compare_reports(log, ran, reports=REPORTS, script=MUTER_SCRIPT):
+    """compare-reports.py on each pair whose two checks this invocation ran (`ran`). Both reports of such a pair must
+    be there and readable: a missing, unreadable or malformed one fails, with the case, the mode and the reason."""
+    found, status, allowed = 0, 0, 0
+    problems = []
     with open(log, "w") as f:
-        def compare(a, b):
-            nonlocal found, status
+        def compare(a, b, *options):
+            nonlocal found, status, allowed
             found += 1
-            f.write(f"== {os.path.relpath(a, REPORTS)} vs {os.path.relpath(b, REPORTS)}\n")
+            f.write(f"== {os.path.relpath(a, reports)} vs {os.path.relpath(b, reports)}\n")
+            done = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "compare-reports.py"), *options, a, b],
+                                  cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            f.write(done.stdout)
             f.flush()
-            rc = subprocess.run([sys.executable, "scripts/compare-reports.py", a, b], cwd=REPO, stdout=f,
-                                stderr=subprocess.STDOUT).returncode
-            status = status or rc
+            allowed += done.stdout.count("(allowed: ")
+            status = status or done.returncode
         for a, b in [("fixture-one-process", "fixture"), ("fixture-units", "fixture-units-shared")]:
-            pa, pb = f"{REPORTS}/{a}.json", f"{REPORTS}/{b}.json"
-            if a in ran and b in ran and os.path.exists(pa) and os.path.exists(pb):
-                compare(pa, pb)
+            if a not in ran or b not in ran:
+                continue
+            paths = {name: os.path.join(reports, f"{name}.json") for name in (a, b)}
+            why = {name: read_run_report(path) for name, path in paths.items()}
+            problems += [f"{name}.json: {reason}" for name, reason in why.items() if reason is not None]
+            if not any(why.values()):
+                compare(paths[a], paths[b])
         if "muter" in ran and "muter-shared" in ran:
-            for pa in sorted(glob.glob(f"{REPORTS}/muter/**/*.json", recursive=True)):
-                pb = pa.replace(f"{REPORTS}/muter/", f"{REPORTS}/muter-shared/", 1)
-                if os.path.exists(pb) and is_run_report(pa) and is_run_report(pb):
-                    compare(pa, pb)
+            pairs, muter_problems, notes = muter_pairs(reports, script)
+            problems += muter_problems
+            for note in notes:
+                f.write(f"compare-reports: {note}\n")
+            for pa, pb in pairs:
+                # 10 mutants of BonMot and FFCParserCombinator crash with one process per mutant and are Killed by
+                # a shared run stopped at an earlier failing test (compare-reports.py --allow-stopped-crash)
+                compare(pa, pb, "--allow-stopped-crash")
+        for problem in problems:
+            f.write(f"compare-reports: {problem}\n")
+        if problems:
+            f.write(f"compare-reports: {len(problems)} report(s) missing, unreadable or malformed (listed above);"
+                    f" {found} pair(s) compared\n")
+            return 1
         if found == 0:
             f.write("compare-reports: no pair of reports (run a check of one process per mutant and its"
                     " --shared-process twin first)\n")
             return 1
-        f.write(f"compare-reports: {found} pair(s), {'all the same' if status == 0 else 'DIFFERENT verdicts'}\n")
+        same = "all the same" + (f" apart from {allowed} allowed difference(s) of verdict (marked above)"
+                                 if allowed else "")
+        f.write(f"compare-reports: {found} pair(s), {same if status == 0 else 'DIFFERENT verdicts'}\n")
     return status
 
 
@@ -325,9 +501,11 @@ def main():
     parser.add_argument("--udid")
     parser.add_argument("--base", default="origin/main", help="what self-mutation compares with (default origin/main)")
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--plan", type=int, metavar="JOBS")
+    parser.add_argument("--plan", metavar="JOBS", help="a number of jobs, or auto")
+    parser.add_argument("--minutes", action="append", default=[], metavar="CHECK=N",
+                        help="the estimate of a check for --plan, in minutes")
     parser.add_argument("checks", nargs="*")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     if args.list:
         print(" ".join(CHECKS))
         return 0
@@ -342,8 +520,22 @@ def main():
         print("run-checks: no checks given", file=sys.stderr)
         return 64
     names = [n for n in CHECKS if n in names]   # the order of CHECKS: the pairs before compare-reports
+    minutes = {}
+    for item in args.minutes:
+        name, _, value = item.partition("=")
+        if name not in CHECKS or not value.isdigit():
+            print(f"run-checks: --minutes takes <check>=<minutes>, not {item}", file=sys.stderr)
+            return 64
+        minutes[name] = int(value)
     if args.plan is not None:
-        print(json.dumps(plan(args.plan, names)))
+        if args.plan != "auto" and not (args.plan.isdigit() and int(args.plan) >= 1):
+            print(f"run-checks: --plan takes a number of jobs or auto, not {args.plan}", file=sys.stderr)
+            return 64
+        jobs, candidates, reason = choose_jobs(names, minutes)
+        given = None if args.plan == "auto" else int(args.plan)
+        groups = candidates[jobs] if given is None else plan(given, names, minutes)
+        print("\n".join(describe_plan(groups, candidates, reason, given, minutes)), file=sys.stderr, flush=True)
+        print(json.dumps(groups))
         return 0
 
     # Reports of an earlier invocation must not be compared with those of this one

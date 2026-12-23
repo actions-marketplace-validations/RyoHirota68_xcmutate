@@ -87,13 +87,14 @@ fi
 ```
 
 The job summary has a row per check; quote those lines in the pull request, with the run's link. Above 300 minutes
-in the plan, cancel and dispatch again with `-f jobs=2` or `3` ([CONTRIBUTING.md](../../../CONTRIBUTING.md#what-to-run-for-which-change)).
+in the plan, cancel and dispatch again with `-f jobs=auto` ([CONTRIBUTING.md](../../../CONTRIBUTING.md#what-to-run-for-which-change)).
 Run the checks again on the final commit if the review changed code that they exercise.
 
 ## 4. Review locally, then push once and open the pull request
 
-Review the whole branch (in Claude Code: `/code-review high`), fix what it finds, run the affected tests again, and
-review again until nothing is left. Then:
+Review the whole branch (in Claude Code: `/code-review high`, which follows [REVIEW.md](../../../REVIEW.md)), fix what
+it finds, run the affected tests again, and review again until nothing is left. `scripts/changed-gates.py` lists the
+changed files that decide whether a change passes; the pull request says why each changed. Then:
 
 ```bash
 git fetch -q && git rebase origin/main          # and run the unit tests again if main moved
@@ -142,14 +143,20 @@ When they are run again is in [CONTRIBUTING.md](../../../CONTRIBUTING.md#from-a-
 ```bash
 git fetch -q && git rebase origin/main          # if main moved since the push: run swift test again, then
 git push --force-with-lease                     # (step 5 says when the regressions run again)
-scripts/merge-when-ready.py <number>            # in the background, after step 5
+scripts/merge-when-ready.py <number> --head "$(git rev-parse HEAD)"    # in the background, after step 5
 ```
 
-It waits for the required checks, runs again a required job that no runner took (and then waits for its workflow
-run to end), and squash-merges. It stops with the reason
-when a check failed, the pull request conflicts with `main` or the merge is refused: fix it as in step 4, rebase if
-needed, push once more and start it again. When that push changes what decides a verdict, run step 5 again before starting it. Do not write a loop of your own. Then check that the issue was closed
-(`gh issue view <issue>`).
+`--head` names the pushed commit whose checks (and regressions, when step 5 applies) you judged enough; the script
+merges only that commit. It waits for the required checks, runs again a required job that no runner took (and then
+waits for its workflow run to end), and squash-merges. It stops with the reason when a check failed, the pull request
+conflicts with `main` or the merge is refused: fix it as in step 4, rebase if needed, push once more and start it again
+with the new head. It also stops, with both SHAs, when the head of the pull request is not the commit given with
+`--head` (a push before or while it ran); while GitHub still reports the head from before the push (an ancestor of `--head`,
+or any commit while the branch on GitHub already points at `--head`), it waits up to two minutes first. Before starting it again with the new head, look at what the push changed:
+when it changes what decides a verdict, run step 5 again first; a clean rebase (no conflict in what decides a verdict
+resolved by hand) or a change that does not affect verdicts does not need that
+([CONTRIBUTING.md](../../../CONTRIBUTING.md#from-a-branch-to-main), step 5). Do not write a loop of your own. Then check
+that the issue was closed (`gh issue view <issue>`).
 
 ## 7. Clean up
 
