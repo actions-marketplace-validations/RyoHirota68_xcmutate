@@ -7,7 +7,8 @@
 
 The names are those of scripts/checks-for-change.py. The tool is built once and its executable copied, so a build
 during a long check does not replace it. Checks that need a simulator share one: the one given with --udid, or one
-that scripts/temp-simulator.sh creates and deletes at the end. Each check writes its output to
+that scripts/temp-simulator.sh lends from its pool of booted simulators when the pool is on (`temp-simulator.sh pool
+start`) and returns at the end, or else creates and deletes at the end. Each check writes its output to
 .build/checks/<check>.log; reports of the fixture, the units and Muter go to .build/checks/reports, where
 compare-reports finds the pairs of one process per mutant and --shared-process.
 
@@ -72,6 +73,120 @@ CHECKS = {
     "action": (dict(command=["scripts/verify-action.sh"]), 10),
     "release": (dict(command=["scripts/make-release.sh"]), 15),
 }
+
+# self-mutation mutates what changed since --base. When that makes no mutant (no Swift file of Sources/ changed, or
+# only lines without mutants: a change of the script itself, a version bump), it runs on this file instead, so that the
+# check still runs the tool on its source; its log and result line say so
+SELF_MUTATION_FALLBACK = "Sources/MutatorCore/DiffFilter.swift"
+SELF_MUTATION_OUT = os.path.join(REPO, ".build", "self-mutation")
+SELF_MUTATION_REPORT = os.path.join(SELF_MUTATION_OUT, "report.json")
+SELF_MUTATION_FILES = ("report.json", "report.md", "gaps.json")
+# The run on what changed fails when a mutant Survived: a gap of the tool's own tests, or an equivalent mutant that
+# `xcmutate accept` records in xcmutate.accepted.json (Accepted). NotReached does not fail it: self-mutation.sh leaves
+# out the suites that run the built executable or compile programs, so code that only those reach is NotReached
+# there; the result line counts them. The run on SELF_MUTATION_FALLBACK only shows that the tool runs on its source,
+# and is not gated.
+
+
+def self_mutation_results():
+    """The results of self-mutation's report; None when there is no report that can be read."""
+    try:
+        with open(SELF_MUTATION_REPORT, encoding="utf-8") as f:
+            results = json.load(f).get("results")
+        return results if isinstance(results, list) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def mutants_in_report():
+    """The number of mutants in self-mutation's report; None when there is no report that can be read."""
+    results = self_mutation_results()
+    return None if results is None else len(results)
+
+
+def self_mutation_counts():
+    """A line with the count of each kind of result in self-mutation's report (`12 mutants: 9 Killed, 2 Survived,
+    1 NotReached`); None without a report."""
+    results = self_mutation_results()
+    if results is None:
+        return None
+    counts = {}
+    for result in results:
+        status = result.get("status", "?") if isinstance(result, dict) else "?"
+        counts[status] = counts.get(status, 0) + 1
+    order = ["Killed", "Crash", "Timeout", "Survived", "NotReached", "Accepted", "CompileError", "NotActivated",
+             "RunnerError"]
+    kinds = sorted(counts, key=lambda k: (order.index(k) if k in order else len(order), k))
+    return f"{len(results)} mutants" + (": " + ", ".join(f"{counts[k]} {k}" for k in kinds) if kinds else "")
+
+
+def keep_self_mutation_reports():
+    """Copies self-mutation's reports into the reports of the checks, which checks.yml keeps as an artifact."""
+    target = os.path.join(REPORTS, "self-mutation")
+    os.makedirs(target, exist_ok=True)
+    for name in SELF_MUTATION_FILES:
+        path = os.path.join(SELF_MUTATION_OUT, name)
+        if os.path.exists(path):
+            shutil.copy2(path, target)
+
+
+def run_self_mutation(base, env, log):
+    """(status, result line or None). Fails without running when the base cannot be read, or contains HEAD while
+    Sources/ has no uncommitted change (a run on main without the previous release's tag as base would mutate nothing
+    of the release)."""
+    def refuse(message):
+        with open(log, "w") as f:
+            f.write(message + "\n")
+        return 1, message
+    if subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
+                      capture_output=True).returncode != 0:
+        return refuse(f"self-mutation: no commit {base} to compare with (--base)")
+    # --since also takes uncommitted changes: refuse only when there are none in Sources/ either
+    uncommitted = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "--", "Sources"], capture_output=True,
+                                 text=True).stdout.strip()
+    if not uncommitted and subprocess.run(["git", "-C", REPO, "merge-base", "--is-ancestor", "HEAD", base]).returncode == 0:
+        return refuse(f"self-mutation: {base} already contains HEAD, so nothing changed since it; before a release,"
+                      " give the previous release's tag (--base, or base of checks.yml)")
+    def remove_reports():
+        for name in SELF_MUTATION_FILES:
+            if os.path.exists(os.path.join(SELF_MUTATION_OUT, name)):
+                os.remove(os.path.join(SELF_MUTATION_OUT, name))
+
+    def result(status, note=None):
+        """The status and the result line: the counts of the report, and why it failed. Without a note (the run on what
+        changed), a Survived fails it."""
+        keep_self_mutation_reports()
+        counts = self_mutation_counts()
+        if counts is None:
+            # A failed build or baseline leaves no report: the log's last line says why
+            return (status, None) if status else (1, "self-mutation: no report at .build/self-mutation/report.json")
+        survived = sum(1 for r in self_mutation_results() if isinstance(r, dict) and r.get("status") == "Survived")
+        if status != 0:
+            counts += f" (xcmutate run ended with exit {status}; see the log)"
+        elif survived and note is None:
+            status = 1
+            counts += " (Survived: add a test, or accept an equivalent mutant; see reports/self-mutation/report.md)"
+        return status, f"{note}: {counts}" if note else f"self-mutation: {counts}"
+
+    remove_reports()
+    status = run_logged("self-mutation", ["scripts/self-mutation.sh", "--since", base], env, log)
+    count = mutants_in_report()
+    if status != 0 or count is None or count > 0:
+        return result(status)
+    note = (f"self-mutation: no mutant in what changed since {base}; ran on {SELF_MUTATION_FALLBACK} instead, which"
+            " only shows that the tool runs on its source")
+    first = log + ".since"
+    os.replace(log, first)
+    remove_reports()
+    status = run_logged("self-mutation", ["scripts/self-mutation.sh", SELF_MUTATION_FALLBACK], env, log)
+    with open(log, "a") as f, open(first) as before:
+        f.write(f"\n{note}\n== the run with --since {base}:\n{before.read()}")
+    os.remove(first)
+    if status == 0 and not mutants_in_report():
+        keep_self_mutation_reports()
+        return 1, f"self-mutation: no mutant in {SELF_MUTATION_FALLBACK} either"
+    return result(status, note)
+
 
 # Pairs that compare-reports compares: (one process per mutant, --shared-process); they stay in one job
 PAIRS = [("fixture-one-process", "fixture"), ("fixture-units", "fixture-units-shared"), ("muter", "muter-shared")]
@@ -253,8 +368,8 @@ def main():
 
     udid, created = args.udid, False
     if any(CHECKS[n][0].get("simulator") for n in names) and not udid:
-        udid = subprocess.run([os.path.join(REPO, "scripts", "temp-simulator.sh"), "create", "--label", "checks"],
-                              check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+        udid = subprocess.run([os.path.join(REPO, "scripts", "temp-simulator.sh"), "get", "--label", "checks",
+                               "--pid", str(os.getpid())], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
         created = True
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -281,11 +396,15 @@ def main():
                 status = compare_reports(log, ran)
             elif name == "init-fixture":
                 status = init_fixture(udid, env, log)
+            elif name == "self-mutation":
+                status, judged = run_self_mutation(args.base, {**env, **spec.get("env", {})}, log)
             else:
                 command = [c.format(udid=udid, base=args.base) for c in spec["command"]]
                 status = run_logged(name, command, {**env, **spec.get("env", {})}, log)
             minutes = (time.time() - start) / 60
             line = last_result_line(log)
+            if name == "self-mutation":
+                line = judged or line
             if name in ("muter", "muter-shared"):
                 status, judged = muter_status(name, status)
                 line = judged or line
@@ -298,7 +417,7 @@ def main():
                   f"{minutes:.0f} min: {line}", flush=True)
     finally:
         if created:
-            subprocess.run([os.path.join(REPO, "scripts", "temp-simulator.sh"), "delete", udid])
+            subprocess.run([os.path.join(REPO, "scripts", "temp-simulator.sh"), "put", udid])
 
     print("\n" + "\n".join(header + [row(*r) for r in results]))
     return 1 if any(status != 0 for _, status, _, _ in results) else 0

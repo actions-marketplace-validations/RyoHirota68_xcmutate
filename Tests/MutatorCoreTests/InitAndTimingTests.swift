@@ -361,6 +361,29 @@ struct InitAndTimingTests {
         // Below the location that `xcodebuild -list` is given (IDECustomDerivedDataLocation)
         let listed = ["_work_l_App-abc_SourcePackages_workspace-state.json.lock", "_work_l2_App-abc_SourcePackages_workspace-state.json.lock", "_work_l_App-abc_other.lock"]
         #expect(PackageLockFiles.names(under: URL(fileURLWithPath: "/work/l"), among: listed) == [listed[0]])
+        // At the end of a run: the names made from the paths, without listing the temporary directory
+        try withTemporaryDirectory { work in
+            let fm = FileManager.default
+            let derivedData = work.appendingPathComponent("DerivedData")
+            let packages = derivedData.appendingPathComponent("SourcePackages")
+            try fm.createDirectory(at: packages.appendingPathComponent("artifacts/sdk/Analytics/Analytics.xcframework/ios"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: packages.appendingPathComponent("registry/downloads/scope/name"), withIntermediateDirectories: true)
+            try "".write(to: packages.appendingPathComponent("artifacts/sdk/Analytics.zip"), atomically: true, encoding: .utf8)
+            #expect(PackageLockFiles.entryPaths(in: packages.appendingPathComponent("artifacts"))
+                == ["sdk", "sdk/Analytics", "sdk/Analytics.zip", "sdk/Analytics/Analytics.xcframework"])
+            let prefix = (CanonicalPath.of(derivedData) + "/SourcePackages").replacingOccurrences(of: "/", with: "_") + "_"
+            let known = PackageLockFiles.knownNames(derivedData: derivedData)
+            #expect(Set(["Package.resolved.lock", "workspace-state.json.lock", "artifacts_sdk.lock", "artifacts_sdk_Analytics.lock",
+                         "artifacts_sdk_Analytics.zip.lock", "registry_downloads_scope_name.lock"].map { prefix + $0 }).isSubset(of: Set(known)))
+            #expect(known.allSatisfy { $0.hasSuffix(".lock") && !$0.contains("/") })
+            // Removed from the temporary directory; the lock file of another directory stays
+            let own = fm.temporaryDirectory.appendingPathComponent(prefix + "artifacts_sdk_Analytics.lock")
+            let other = fm.temporaryDirectory.appendingPathComponent(prefix.replacingOccurrences(of: "_DerivedData_", with: "_DerivedData2_") + "Package.resolved.lock")
+            for file in [own, other] { try "".write(to: file, atomically: true, encoding: .utf8) }
+            defer { try? fm.removeItem(at: other) }
+            PackageLockFiles.removeKnown(derivedData: derivedData)
+            #expect(!fm.fileExists(atPath: own.path) && fm.fileExists(atPath: other.path))
+        }
     }
 
     /// A discovery build that fails names the phase, the container, scheme and destination, shows the error lines of
@@ -401,6 +424,10 @@ struct InitAndTimingTests {
         let withCompiler = ProjectSetup.buildFailure(log: Self.untrustedMacrosWithCompilerErrorsLog, logPath: "/w/build.log", facts: Self.facts())
         #expect(withCompiler.contains("Give init --build-arg=-skipMacroValidation") && !withCompiler.contains("A file was not found"))
         #expect(withCompiler.components(separatedBy: "\n")[1].contains("must be enabled before it can be used"))
+        // Without macros, a missing file is named before another known cause (here signing), which may follow from it
+        let missingAndSigning = ProjectSetup.buildFailure(log: "/r/App/Generated.swift: error: Build input file cannot be found: '/r/App/Generated.swift'\nerror: Code Signing Error: no profile\n",
+                                                          logPath: "/w/build.log", facts: Self.facts())
+        #expect(missingAndSigning.contains("A file was not found: /r/App/Generated.swift") && !missingAndSigning.contains("Code signing failed"))
     }
 
     /// The lines of a build that stopped at untrusted package macros, as xcodebuild 26 prints them (#174).
@@ -494,7 +521,7 @@ struct InitAndTimingTests {
         #expect(trial.stopped?.hasPrefix("[build] build-for-testing fails") == true && trial.stopped?.hasSuffix("log: \(work)/work-plain/logs/build-base.log") == true)
         let build = "\(ProjectSetup.trialFailure(trial, name: "trial 1 (one process per mutant)", facts: Self.facts(), trialDestination: "id=TRIAL", simulator: "iPhone 17", output: output, outputPath: "\(work)/plain.log"))"
         #expect(build.hasPrefix("[trial 1 (one process per mutant): build] the trial run (scheme App, a new simulator like iPhone 17 (id=TRIAL), made by init) stopped with exit code 2"))
-        #expect(build.contains("Run init again with --prepare") && build.contains("writes it into `run` as `prepare`") && build.hasSuffix("output of the trial: \(work)/plain.log"))
+        #expect(build.contains("Run init again with --prepare") && build.contains("give later runs the same --prepare") && !build.contains("as `prepare`") && build.hasSuffix("output of the trial: \(work)/plain.log"))
         var baseline = ProjectSetup.Trial(exitCode: 6)
         baseline.stopped = "[baseline] tests fail with all mutants off (status 65)\n    AppTests.CartTests/testTotal\n  log: \(work)/plain-logs/baseline.log"
         let failed = "\(ProjectSetup.trialFailure(baseline, name: "trial 1 (one process per mutant)", facts: Self.facts(), trialDestination: "id=TRIAL", simulator: "iPhone 17", output: "", outputPath: "p.log"))"
@@ -646,16 +673,53 @@ struct InitAndTimingTests {
         ])
     }
 
-    /// --prepare given to init is written into `run`, and the config file hands it to run as --prepare.
-    @Test func thePrepareCommandIsWrittenAndRead() throws {
+    /// #241: --prepare given to init is not written into `run`, since the config file cannot make the tool run a
+    /// command (SECURITY.md): it stays a comment that says to give it to each run. A file that has the key (init of
+    /// 0.19.0 to 0.21.0 wrote it), in `run` or in a profile, stops the run with what to do instead, before anything runs.
+    @Test func thePrepareCommandIsNotWrittenAndAFileWithItStopsTheRun() throws {
         var facts = Self.facts()
         facts.prepare = "xcodegen generate"
         let recommendation = ProjectSetup.recommend(facts: facts, plain: Self.trial(seconds: 10), fast: nil, fastOptions: [])
-        #expect(recommendation.run["prepare"] as? String == "xcodegen generate" && recommendation.reasons.contains { $0.hasPrefix("prepare: given to init") })
+        #expect(recommendation.run["prepare"] == nil)
+        #expect(recommendation.reasons.contains { $0.hasPrefix("prepare: given to init") && $0.hasSuffix("give it to each run, --prepare 'xcodegen generate'") })
+        let yaml = ProjectSetup.yamlDocument(recommendation, existingText: nil, carried: [:])
+        #expect(yaml.contains("  # prepare: given to init") && !yaml.contains("\n  prepare:"), "\(yaml)")
         try withTemporaryDirectory { directory in
-            let file = directory.appendingPathComponent("config.json")
-            try #"{"run": {"prepare": "cp \"$XCMUTATE_ORIGINAL_ROOT/Local.xcconfig\" ."}}"#.write(to: file, atomically: true, encoding: .utf8)
-            #expect(try RunProfile.expand(configAt: file, profile: nil, given: ["run"]).arguments == ["--prepare", #"cp "$XCMUTATE_ORIGINAL_ROOT/Local.xcconfig" ."#])
+            let written = directory.appendingPathComponent("written.yml")
+            try yaml.write(to: written, atomically: true, encoding: .utf8)
+            let values = try #require(try ConfigFile.object(at: written))
+            #expect((values["run"] as? [String: Any])?["prepare"] == nil && (values["run"] as? [String: Any])?["scheme"] != nil)
+            // A command of several lines stays inside the comment, and the file reads back
+            var multiline = Self.facts()
+            multiline.prepare = "cp \"$XCMUTATE_ORIGINAL_ROOT/Local.xcconfig\" .\nxcodegen generate"
+            let text = ProjectSetup.yamlDocument(ProjectSetup.recommend(facts: multiline, plain: Self.trial(seconds: 10), fast: nil, fastOptions: []), existingText: nil, carried: [:])
+            #expect(text.contains("\n  # xcodegen generate'") && !text.contains("\nxcodegen"), "\(text)")
+            try text.write(to: written, atomically: true, encoding: .utf8)
+            let reread = try #require(try ConfigFile.object(at: written))
+            #expect(ProjectSetup.sameValue(ProjectSetup.withoutExplanations(reread["run"] as Any), ProjectSetup.withoutExplanations(values["run"] as Any)))
+            for (name, text) in [
+                ("config.json", #"{"run": {"scheme": "App", "prepare": "cp \"$XCMUTATE_ORIGINAL_ROOT/Local.xcconfig\" ."}}"#),
+                ("xcmutate.yml", "run:\n  scheme: App\nprofiles:\n  pr:\n    prepare: xcodegen generate\n"),
+            ] {
+                let file = directory.appendingPathComponent(name)
+                try text.write(to: file, atomically: true, encoding: .utf8)
+                let profile: String? = name == "config.json" ? nil : "pr"
+                // Also when the command line gives --prepare: the key has to go from the file
+                for given in [["run"], ["run", "--prepare", "true"]] {
+                    #expect {
+                        try RunProfile.expand(configAt: file, profile: profile, given: given)
+                    } throws: { error in
+                        let text = "\(error)"
+                        return text.contains("`prepare` (\(profile.map { "profile \($0)" } ?? "config")) is not read, and nothing was run")
+                            && text.contains("SECURITY.md") && text.contains("0.19.0 to 0.21.0")
+                            && text.contains(name == "config.json" ? #"--prepare 'cp "$XCMUTATE_ORIGINAL_ROOT/Local.xcconfig" .'"# : "--prepare 'xcodegen generate'")
+                    }
+                }
+            }
+            // An explanation key of a JSON file is not the option
+            let commented = directory.appendingPathComponent("commented.json")
+            try #"{"run": {"scheme": "App", "_prepare": "xcodegen generate"}}"#.write(to: commented, atomically: true, encoding: .utf8)
+            #expect(try RunProfile.expand(configAt: commented, profile: nil, given: ["run"]).arguments == ["--scheme", "App"])
         }
     }
 
@@ -836,6 +900,10 @@ struct InitAndTimingTests {
 
     /// What an init that was killed left is removed by the next one; that of an init still running is not.
     @Test func theNextInitRemovesWhatAKilledOneLeft() throws {
+        // Without --work-dir, init works in a directory of its own, so that this lists that directory and not the
+        // whole temporary directory
+        #expect(ProjectSetup.temporaryBase.lastPathComponent == "xcmutate-init")
+        #expect(ProjectSetup.temporaryBase.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL)
         let finished = Process()
         finished.executableURL = URL(fileURLWithPath: "/usr/bin/true")
         try finished.run()

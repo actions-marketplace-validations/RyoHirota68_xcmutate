@@ -74,7 +74,7 @@ import Testing
     /// --exclude-standard`), has the same pages when its directories are walked, also with build products beside them.
     @Test(.enabled(if: (try? DocumentationLinkTests.gitKnows(repositoryRoot)) == true, "needs a git clone"))
     func walkingACopyFindsThePagesThatGitLists() throws {
-        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("doc-pages-\(UUID().uuidString)")
+        let copy = Scratch.unique("doc-pages")
         defer { try? FileManager.default.removeItem(at: copy) }
         // The Markdown files and a few others, so that the walk also passes directories without pages; like the work
         // copy, without the files that are deleted but still in git's index
@@ -101,7 +101,7 @@ import Testing
 
     /// Names with other than ASCII letters, and a link, which is listed under its own name.
     @Test func walkingListsNamesAsTheyAreAndLinksUnderTheirOwnName() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("doc-walk-\(UUID().uuidString)")
+        let root = Scratch.unique("doc-walk")
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root.appendingPathComponent("docs/guías"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".build/checkouts"), withIntermediateDirectories: true)
@@ -117,6 +117,11 @@ import Testing
 
     static let repositoryURL = "https://github.com/RyoHirota68/xcmutate/blob/main/"
 
+    /// A file of changelog.d/ other than its README: an entry that the release puts into CHANGELOG.md.
+    static func isChangelogEntry(_ page: String) -> Bool {
+        page.hasPrefix("changelog.d/") && page != "changelog.d/README.md"
+    }
+
     @Test func everyLinkPointsAtAFileAndAHeadingThatExist() throws {
         var problems: [String] = []
         let pages = try Self.pages()
@@ -131,6 +136,9 @@ import Testing
                     base = ""
                 } else if target.contains("://") || target.hasPrefix("mailto:") {
                     continue
+                } else if Self.isChangelogEntry(page) {
+                    // Collected into CHANGELOG.md at the top of the repository, so its links start there
+                    base = ""
                 } else {
                     base = (page as NSString).deletingLastPathComponent
                 }

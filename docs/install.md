@@ -1,6 +1,6 @@
 # Installing xcmutate
 
-There are three ways to get the tool: Homebrew, a build from source, or the archive of a release. Homebrew and the archive install the prebuilt binary of the latest release ([releases page](https://github.com/RyoHirota68/xcmutate/releases)).
+There are four ways to get the tool: Homebrew, a build from source, the archive of a release, or Mint. Homebrew and the archive install the prebuilt binary of the latest release ([releases page](https://github.com/RyoHirota68/xcmutate/releases)).
 
 ## Homebrew
 
@@ -58,7 +58,7 @@ Releases carry a Linux x86_64 archive for each supported Swift toolchain, with a
 | 6.4.x | `xcmutate-<version>-linux-x86_64-swift6.4.tar.gz` | the `swift:6.4` Docker image |
 | another version, or aarch64 | none: build from source | |
 
-Before each release, CI installs every archive in its image and runs a mutation run with `--runner swiftpm` on a package (Killed 1, Survived 1). Releases up to 0.20.0 carry only `xcmutate-<version>-linux-x86_64.tar.gz`, built with Swift 6.3; later releases still carry it, the same file as the one for 6.3, for downloads written for 0.20.0. The Swift of a GitHub-hosted Ubuntu runner is installed in another directory, so no archive starts there; build from source. (`--static-swift-stdlib` would remove the dependency, but with it `--runner swiftpm` stops after the build: the statically linked Foundation does not write the property list that the tool writes for the test bundles.) With `VERSION` set to the release, without the leading v:
+Before each release, CI installs every archive in its image and runs a mutation run with `--runner swiftpm` on a package (Killed 1, Survived 1). Each release since 0.20.0 also carries `xcmutate-<version>-linux-x86_64.tar.gz`, the same file as the one for Swift 6.3 (0.20.0 carries only that one; earlier releases have no Linux archive). The Swift of a GitHub-hosted Ubuntu runner is installed in another directory, so no archive starts there; build from source. (`--static-swift-stdlib` would remove the dependency, but with it `--runner swiftpm` stops after the build: the statically linked Foundation does not write the property list that the tool writes for the test bundles.) With `VERSION` set to the release, without the leading v:
 
 ```bash
 toolchain="$(swift --version 2>/dev/null | sed -n 's/.*Swift version \([0-9]*\.[0-9]*\).*/\1/p' | head -1)"
@@ -69,14 +69,14 @@ curl -fsSLO "$base/$name.tar.gz.sha256"
 sha256sum -c "$name.tar.gz.sha256" && tar -xzf "$name.tar.gz" && "$name/xcmutate" --version
 ```
 
-The GitHub Action downloads the archive of the runner's toolchain on a Linux runner ([ci.md](ci.md#on-linux)).
+On a Linux runner the GitHub Action downloads the archive of the runner's toolchain, and builds the tool from source when there is none or it does not start; with the input `version` set, the step fails instead ([ci.md](ci.md#on-linux)).
 
 ## The release archive
 
 This too needs a tagged release. Each release carries `xcmutate-<version>-macos-universal.tar.gz` and a `.sha256` file:
 
 ```bash
-VERSION=0.21.0
+VERSION=0.22.0
 curl -fsSLO "https://github.com/RyoHirota68/xcmutate/releases/download/v$VERSION/xcmutate-$VERSION-macos-universal.tar.gz"
 curl -fsSLO "https://github.com/RyoHirota68/xcmutate/releases/download/v$VERSION/xcmutate-$VERSION-macos-universal.tar.gz.sha256"
 shasum -a 256 -c "xcmutate-$VERSION-macos-universal.tar.gz.sha256"
@@ -96,7 +96,7 @@ You can make the same archive yourself from a clone: `scripts/make-release.sh` b
 
 ### Where an archive was built
 
-A `.sha256` file shows that a download is complete, not where it came from: it is published beside the archive, by the same hands. Releases after 0.21.0 also carry a build provenance attestation for each archive (the macOS archive and every Linux archive), signed by the run of the `Release` workflow that built it. With the [GitHub CLI](https://cli.github.com):
+A `.sha256` file shows that a download is complete, not where it came from: it is published beside the archive, by the same hands. Releases since 0.22.0 also carry a build provenance attestation for each archive (the macOS archive and every Linux archive), signed by the run of the `Release` workflow that built it. With the [GitHub CLI](https://cli.github.com):
 
 ```bash
 gh attestation verify "xcmutate-$VERSION-macos-universal.tar.gz" --repo RyoHirota68/xcmutate \
@@ -104,6 +104,22 @@ gh attestation verify "xcmutate-$VERSION-macos-universal.tar.gz" --repo RyoHirot
 ```
 
 It passes only for the exact bytes that the workflow built in its run on the tag `v$VERSION`, and fails for an archive that differs by one byte. Keep `--source-ref`: without it, the command also accepts an archive of a trial run of the workflow on a branch. The same command checks a Linux archive. Releases up to 0.21.0 have no attestation, and the command finds none for them.
+
+### Whether a file is one that a release published
+
+Releases up to 0.22.0 are not immutable, and `gh release verify-asset` fails for them. The commands of this section are for a later release: set `VERSION` to it.
+
+An immutable release cannot be changed after it is published: its tag cannot be moved or deleted, and its files cannot be replaced, added or removed. When it is published, GitHub signs a release attestation that names the tag and the digest of each of its files. With a version of the GitHub CLI that has `gh release verify-asset`:
+
+```bash
+gh release verify-asset "v$VERSION" "xcmutate-$VERSION-macos-universal.tar.gz" --repo RyoHirota68/xcmutate
+```
+
+It passes only for a file with the digest of one of the files of release `v$VERSION`, and fails for a file that differs by one byte. `gh release verify "v$VERSION" --repo RyoHirota68/xcmutate` prints the files and digests that the attestation names.
+
+The two commands answer different questions. `gh attestation verify` (above) says which run of the `Release` workflow built an archive, and from which tag. `gh release verify-asset` says that a file is one that the release published, and says nothing about how it was built. You need no list of SHA-256 values for either: each checks one version, named on the command line.
+
+Whether a release is immutable: the release page shows the label "Immutable", and `gh release view "v$VERSION" --repo RyoHirota68/xcmutate --json isImmutable` prints `{"isImmutable":true}`.
 
 ## Mint
 
@@ -126,4 +142,4 @@ Delete the executable, or run `brew uninstall xcmutate`.
 
 The tool keeps work directories under `~/Library/Caches/xcmutate/`, one per repository, and removes those that no run has used for 14 days. `xcmutate clean --all` removes them all; run it before you delete the executable, or delete that directory by hand.
 
-Outside the directories you name on the command line, the tool writes only there. Two things happen on your simulators: the app under test is installed on the simulator you name, and `run --workers` creates worker simulators, which it deletes again.
+Besides that directory, the tool writes the files that a command is for (`xcmutate.yml` of `init`, `xcmutate.accepted.json` of `accept`, the files of `agent-guide --install`, the source files that `apply` and `instrument --in-place` change) and the reports and other files you give paths for. It also keeps a small record of the runs that use a simulator in `~/Library/Caches/xcmutate-simulator-users`, and writes some logs and the trials of `init` into the temporary directory. On your simulators, the app under test is installed on the simulator you name, and `run --workers` and `init` create simulators of their own, which they delete again.

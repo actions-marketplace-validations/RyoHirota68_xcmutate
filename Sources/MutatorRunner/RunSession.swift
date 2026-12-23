@@ -290,8 +290,9 @@ public final class RunSession {
         }
         defer { workLock.release() }
         // xcodebuild leaves lock files for this DerivedData directory in the temporary directory (removed while the
-        // work directory is still locked, so that no other run is building there)
-        defer { PackageLockFiles.remove(derivedData: derivedData) }
+        // work directory is still locked, so that no other run is building there). By name: listing the temporary
+        // directory could take many seconds, after --time-limit and Ctrl-C too
+        defer { PackageLockFiles.removeKnown(derivedData: derivedData) }
         // --workers with a simulator by name that is not one simulator here: not a Mac, where the workers would share
         // the destination, but a destination to name better (checked before the build, not after the baseline)
         if config.workers > 1 + config.additionalDestinations.count, let json = SimulatorWorkers.listJSON(),
@@ -374,10 +375,14 @@ public final class RunSession {
             progress("--only: \(config.onlyKeys.count) keys given\(keys.count < config.onlyKeys.count ? " (\(keys.count) different ones)" : ""), \(selected.count) mutants selected")
         }
         var sampling: RunReport.Sampling?
+        /// The place of each sampled key in the order in which a sampled run runs its mutants (`MutantSample.ordered`)
+        var sampleRanks: [String: Int]?
         if let limit = config.maxMutants, selected.count > limit {
             // Which mutants: decided by their stable keys alone, so that the same sources give the same sample on every
             // machine and a change elsewhere in the code moves few mutants in or out of it
-            let chosen = MutantSample.choose(selected.map(\.key), limit: limit)
+            let order = MutantSample.ordered(selected.map(\.key), limit: limit)
+            let chosen = Set(order)
+            sampleRanks = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
             sampling = RunReport.Sampling(limit: limit, candidates: selected.count, omittedKeys: selected.map(\.key).filter { !chosen.contains($0) })
             let message = "--max-mutants \(limit): \(limit) of \(selected.count) mutants are examined, chosen by their stable keys; the other \(selected.count - limit) are not in this report. The score is that of the sample, and a gate that passes says nothing about the mutants that were left out."
             selected = selected.filter { chosen.contains($0.key) }
@@ -598,8 +603,8 @@ public final class RunSession {
             let failedText = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
             // Package macros that xcodebuild was not allowed to use stop every build whatever the mutants: no mutant is
             // blamed for errors in the code that uses them, and no build is spent on finding one
-            if !Self.untrustedMacroLines(inLog: failedText).isEmpty {
-                throw RunError.stage("build", Self.buildFailureWithoutCompilerErrors(log: failedText), log: log.path)
+            if let message = Self.untrustedMacroStop(inLog: failedText) {
+                throw RunError.stage("build", message, log: log.path)
             }
             if !observing.isEmpty, let split = observationErrors(in: failedText, mutants: active) {
                 // At most two such rounds: then no mutant is compared any more, and the build goes on as without
@@ -957,9 +962,7 @@ public final class RunSession {
         // file with a fixed name in the temporary directory). What is detected in such a run is not final.
         let sharedDestination = Set(destinations).count < destinations.count
         if sharedDestination {
-            let message = "\(destinations.count) workers run on one destination (\(config.xcode.runner == .swiftpm ? "swift test on this machine" : config.xcode.destination)), so their test processes can disturb each other. " + (config.confirmKills == .none
-                ? "With --confirm-kills none, a test that fails for that reason is reported as a detection."
-                : "Every mutant that is detected while they run side by side is run again alone at the end, and that run decides; --workers therefore saves time only on the mutants that survive.")
+            let message = Self.sharedDestinationMessage(workers: destinations.count, xcode: config.xcode, confirmKills: config.confirmKills)
             progress(message)
             warnings.append(RunWarning(kind: "sharedDestination", message: message))
         }
@@ -1115,7 +1118,13 @@ public final class RunSession {
         RunProgress.begin("mutants", hint: { executor.progressHint() })
         var executorError: Error?
         do {
-            try executor.run(active: active, reached: reached)
+            // With a time limit, a sample runs in the order of its priorities, which alternates between the files: a
+            // run that the limit cuts short has then examined mutants of every part of the sample, not of the first
+            // files alone. Only then: a chunk of a shared process then holds mutants of every file, and the run without
+            // mutants at its start (`narrowedGate`) runs the suites of all of them, which a run that cannot be cut
+            // short need not pay. The report keeps the order of the files (`selected`)
+            let queue = config.timeLimit == nil ? active : sampleRanks.map { MutantSample.inRunOrder(active, ranks: $0) } ?? active
+            try executor.run(active: queue, reached: reached)
         } catch {
             executorError = error
         }
@@ -1205,11 +1214,7 @@ public final class RunSession {
                 interrupted = true
                 warnings.append(cutShort(" after the last mutant; all mutants were run, but the check for state left by earlier runs was not completed."))
             }
-            // Settling may add to a warning taken above (a stateLeak of the same mutant): those are taken again
-            if executor.warnings.count >= warningsTaken {
-                warnings.replaceSubrange(warningsStart..<(warningsStart + warningsTaken), with: executor.warnings.prefix(warningsTaken))
-            }
-            warnings += executor.warnings.dropFirst(warningsTaken)
+            Self.takeSettlingWarnings(executor.warnings, into: &warnings, start: warningsStart, taken: warningsTaken)
             let unsettledWorkers = executor.liveWorkers.sorted().filter { !settledWorkers.contains($0) }
             if !unsettledWorkers.isEmpty, !interrupted {
                 RunProgress.begin("final baseline", hint: {
@@ -1225,7 +1230,7 @@ public final class RunSession {
                                                                                 log: finalLog, timeout: config.baselineTimeout)
                 durations.finalBaselineSeconds += finalOutcome.duration
                 let finalSummary = TestSummary.load(finalBundle)
-                let place = index == 0 ? "" : " on worker \(index + 1) (\(workers[index].xcode.placeDescription))"
+                let place = Self.finalBaselinePlace(worker: index, description: workers[index].xcode.placeDescription)
                 if InterruptState.isInterrupted {
                     interrupted = true
                     warnings.append(cutShort(" during the final baseline; all mutants were run, but the check for state left by earlier runs was not completed."))
@@ -1698,6 +1703,35 @@ public final class RunSession {
         macros.isEmpty ? Array(errors.suffix(5)) : Array((macros + errors.filter { !macros.contains($0) }).prefix(5))
     }
 
+    /// The message that stops the run when a build failed on package macros that xcodebuild was not allowed to use:
+    /// they stop every build whatever the mutants, so no mutant is blamed and no build is spent on finding one. nil:
+    /// the log names no such macro.
+    static func untrustedMacroStop(inLog log: String) -> String? {
+        untrustedMacroLines(inLog: log).isEmpty ? nil : buildFailureWithoutCompilerErrors(log: log)
+    }
+
+    /// The warning that several workers share one destination.
+    static func sharedDestinationMessage(workers: Int, xcode: XcodeOptions, confirmKills: KillConfirmation) -> String {
+        "\(workers) workers run on one destination (\(xcode.runner == .swiftpm ? "swift test on this machine" : xcode.destination)), so their test processes can disturb each other. " + (confirmKills == .none
+            ? "With --confirm-kills none, a test that fails for that reason is reported as a detection."
+            : "Every mutant that is detected while they run side by side is run again alone at the end, and that run decides; --workers therefore saves time only on the mutants that survive.")
+    }
+
+    /// The executor's warnings after the destinations were settled. The first `taken` of them were put into `warnings`
+    /// at `start` before; settling may have added to one of those (a stateLeak of the same mutant), so they are taken
+    /// again, and the warnings that settling added are appended.
+    static func takeSettlingWarnings(_ executorWarnings: [RunWarning], into warnings: inout [RunWarning], start: Int, taken: Int) {
+        if executorWarnings.count >= taken {
+            warnings.replaceSubrange(start..<(start + taken), with: executorWarnings.prefix(taken))
+        }
+        warnings += executorWarnings.dropFirst(taken)
+    }
+
+    /// Where the final baseline ran, for its warnings: nothing for the first worker, which is the run's destination.
+    static func finalBaselinePlace(worker index: Int, description: String) -> String {
+        index == 0 ? "" : " on worker \(index + 1) (\(description))"
+    }
+
     /// The error lines of a build log that say that xcodebuild did not allow a package's macro ("Macro “…” from package
     /// “…” must be enabled before it can be used"), each once.
     static func untrustedMacroLines(inLog log: String) -> [String] {
@@ -1717,7 +1751,8 @@ public final class RunSession {
     /// What to do about a failed build whose error lines show a known cause (Xcode missing, an unknown scheme, package
     /// macros that were not trusted, packages that could not be fetched, signing, a destination that names no device);
     /// nil when none is known. `forInit` names init's way of passing an option, which init writes into `run`.
-    static func knownBuildCause(errors: [String], destination: String, destinationSource: String, githubActions: Bool, forInit: Bool = false) -> String? {
+    static func knownBuildCause(errors: [String], destination: String, destinationSource: String = "the command line", githubActions: Bool = false,
+                                forInit: Bool = false) -> String? {
         let all = errors.joined(separator: "\n")
         let macros = untrustedMacroLines(inLog: all)
         if all.contains("missing DEVELOPER_DIR") || all.contains("requires Xcode") || all.contains("unable to find utility \"xcodebuild\"") || all.contains("no developer tools were found") {
@@ -1978,6 +2013,10 @@ public final class RunSession {
         if !outcome.timedOut, outcome.status != 0, summary.map({ $0.failedTests == 0 }) ?? true {
             observation.lastOutput = SwiftPMResults.lastOutput(logText)
             observation.logPath = log.path
+            if xcode.options.runner == .swiftpm, !SwiftPMResults.crashes(inLog: logText).crashed {
+                let open = SwiftPMResults.unfinishedSwiftTestingBeforeSummary(inLog: logText)
+                if !open.isEmpty { observation.unfinishedSwiftTesting = open }
+            }
         }
         let running = outcome.runningAtStop.isEmpty ? "" : "; running then: " + outcome.runningAtStop.prefix(5).joined(separator: ", ")
         func seconds(_ value: Double?) -> String { value.map { String(format: "%.0f s", $0) } ?? "the limit" }

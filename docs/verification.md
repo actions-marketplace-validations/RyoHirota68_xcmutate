@@ -2,7 +2,7 @@
 
 A wrong verdict of a mutation testing tool does not show in the score, so the verdicts have to be checked some other way. This page lists what the verdicts of xcmutate are checked against, what kinds of wrong results were found on the way, and what has not been verified. The mechanisms themselves are described in [how-it-works.md](how-it-works.md#self-checks).
 
-Everything here refers to version 0.13.0, checked with Xcode 27.2 on an iOS 27.2 simulator and on macOS 27.0.
+Each section says which version or date its results come from. The checks ran with Xcode 27.2 on an iOS 27.2 simulator and on macOS 27.0 unless a section says otherwise.
 
 ## What each verdict needs
 
@@ -12,7 +12,7 @@ A mutation testing tool can report *Survived* for a mutant that was never really
 |---|---|---|
 | Survived | A record that the mutant was switched on while the tests ran, and a run that executed as many tests as the baseline. Without them the result is an error | Nothing |
 | Killed | The same tests have passed with every mutant off since the last failing run on that destination | `--confirm-kills` (below) |
-| Killed with `--confirm-kills restore` (not the default) | Instead of a run without mutants after a failing run, the app's containers and the simulator's keychain are put back to a copy taken right before the baseline, and what the copy does not cover (keychain by access group, pasteboard, privacy permissions, the app's notifications, the App Groups of other apps except those only of the apps that come with the simulator, the records of Photos and Contacts, Calendar's items outside subscribed calendars) must equal the copy's; otherwise the tests are run as with `auto`. It rests on two assumptions that are not checked: the tests depend on nothing outside the simulator, and give the same result from the same state | Use `auto` when either assumption does not hold |
+| Killed with `--confirm-kills restore` (not the default) | Instead of a run without mutants after a failing run, the app's containers and the simulator's keychain are put back to a copy taken right before the baseline, and what the copy does not cover (keychain by access group, pasteboard unless all of it came from the Mac's, privacy permissions, the app's notifications, the App Groups of other apps except those only of the apps that come with the simulator, the records of Photos and Contacts, Calendar's items outside subscribed calendars) must equal the copy's; otherwise the tests are run as with `auto`. It rests on two assumptions that are not checked: the tests depend on nothing outside the simulator, and give the same result from the same state | Use `auto` when either assumption does not hold |
 | Survived with `--select-tests reach` | A mutant that passes the suites that execute it is run against all selected tests before it is reported as Survived. When only tests of suites that do not reach the mutant fail in that run, it is run once more right after the tests passed without mutants, and it is Killed only if that run fails too | `--no-recheck-survivors` skips that run; such survivors are marked in every report and can be false. With `--confirm-kills none` a failure of that run counts as it is |
 | Killed with `--select-tests reach` | The suites that reach the mutant detect it. For a mutant that is run against all selected tests, the suites that detected other mutants of its declaration can detect it first, run by themselves ([usage.md](usage.md#--select-tests-reach)). The report marks such results (`narrowedOnly`), because state of another suite can hide a mutant in a run of all tests | `--confirm-kills full` also runs them against all selected tests, and that run decides |
 | Any result with `--only-testing` or `--select-tests auto` | The result holds among the selected tests only: a test that was not selected might still reach or detect the mutant. The report states that | Nothing |
@@ -104,6 +104,10 @@ Embedding mutants must not change what the program does while every mutant is of
 
 `scripts/self-mutation.sh` runs xcmutate on the files of its own source that decide verdicts, against its own unit tests. The last full run was made with a development version shortly before 0.13.0: 256 mutants were judged and 235 detected (91.8%). No survivor was left in the files that turn an observation into a verdict, read the config file, or decide which tests must pass before a mutant runs. For version 0.13.0 the run covered the lines changed since: 105 mutants, 81 detected. Tests were added for four of the nine survivors; the other five are equivalent or change nothing a reader of the report can see.
 
+A run over the changes of #168 and #178 (the warnings about state that a mutant left behind, and the messages of a failed build) detected 24 of 47 reached mutants. Tests were added for those declarations, and the 34 mutants that are on their lines now were run again (`--only`): 31 detected (one of them a Timeout), 3 survived. Two of the survivors change the operand `!first.failed.isEmpty` in `MutantExecutor.standsAlone`; it decides only when the tests run through xcodebuild, since with the test runner of the unit tests the other operand is always true. The third removes a progress line whose text the report's `stateLeak` warning also holds.
+
+The run leaves out the tests that compile programs or run the built `xcmutate` executable: they take most of the time, and the executable's messages are not seen while its own source is mutated. Only those tests reach `Sources/xcmutate`, so its mutants are NotReached in this run. The decisions that end a run (its exit code, the end of the progress file) and those of `RunSession.run()` are therefore functions of `MutatorRunner` that the unit tests call. What only a whole run reaches is left to the fixture runs and the regression fixtures: the rest of `Sources/xcmutate`, the lines of `RunSession.run()` that call those functions, and the parts of `MutantExecutor` that run only on a real destination (the first run of a worker's tests, and the warning about a process that ended without a result after a mutant's run).
+
 ## A large production iOS app
 
 The tool was run repeatedly on a large production iOS app while it was developed: first on two files, later on eight files with about 200 mutants and about 1,200 tests in the selection.
@@ -116,4 +120,4 @@ The times of these runs are in [speed.md](speed.md#a-large-production-app).
 
 ## What has not been verified
 
-[limitations.md](limitations.md#not-yet-verified) lists what has not been tried (toolchains, platforms, Homebrew, most of the GitHub Action, the speed of `--workers`) and the two known issues.
+[limitations.md](limitations.md#not-yet-verified) lists what has not been tried (toolchains, platforms, parts of the GitHub Action, some options) and the [known issues](limitations.md#known-issues).

@@ -1,7 +1,7 @@
 # Releasing
 
-How a version of xcmutate is published. The maintainer does this; contributors only add their line to the
-`## [Unreleased]` section of `CHANGELOG.md` in their pull request.
+How a version of xcmutate is published. The maintainer does this; contributors only add their entry as a file of
+`changelog.d/` in their pull request ([changelog.d/README.md](../../changelog.d/README.md)).
 
 A release is a version tag `v<x.y.z>` on `main`. The tag starts the `Release` workflow
 (`.github/workflows/release.yml`), which checks that the tag is the version of the sources, runs the unit tests, builds
@@ -27,6 +27,30 @@ must choose the archive of its toolchain and key its cache by the toolchain) and
 [example 8](../examples.md) (a checkout pinned by commit): Killed 1 and Survived 1, or the release is not published.
 `ci.yml` runs the same jobs on every pull request, without uploading anything. The script runs only on Linux x86_64.
 
+The job `publish` (`scripts/publish-release.py`) uploads the nine files to a draft release of the tag and publishes
+the draft only when it holds exactly those files, each with the digest of the file that the run built, and when the
+built files pass the checks below that need no published release (the `.sha256` files, the formula and `gh attestation
+verify`): a release with immutable releases enabled cannot be changed once it is published, so it must not be
+published without its files. It never creates the tag (the tag must be on GitHub, on the commit of the run) and never
+changes a published release.
+What a run finds decides what it does:
+
+- no release of the tag: it creates the draft, uploads the files, checks them and publishes it;
+- a draft (a run that stopped before publishing): it replaces the files that differ, removes those that are not the
+  release's, checks them and publishes it;
+- a published release with all nine files (a run that failed later, at the tap): it uploads nothing and goes on;
+- a published release without all of them: it stops. Make the next patch version.
+
+Then it downloads the files of the published release and checks them as a user would: the `.sha256` files, the SHA-256
+of the macOS archive in the formula, `gh attestation verify` for the tag on each archive (and a changed copy must
+fail), and, when the release is immutable, `gh release verify` and `gh release verify-asset` on each archive (and a
+changed copy must fail; it waits up to a minute for GitHub's release attestation). When the release is not immutable,
+it warns. The tap gets the formula of the published release. A dry run does not reach this job;
+`scripts/verify-publish-release.py` runs the script against a fake `gh` (CI runs it on every pull request).
+
+Immutable releases are a setting of the repository (Settings → General → Releases, "Enable release immutability"). It
+applies to releases published after it is enabled; a release published before keeps what it was.
+
 A dry run builds and checks every archive of a branch without a tag and without creating a release:
 `gh workflow run release.yml --ref <branch> -f dry_run=true`. Run it after changing `release.yml` or the scripts it
 calls.
@@ -35,7 +59,12 @@ calls.
 
 1. **A release pull request.** On a branch from `main`:
    - `ToolInfo.version` in `Sources/MutatorRunner/ToolInfo.swift`;
-   - the heading `## [Unreleased]` of `CHANGELOG.md` becomes `## [<version>] - <date of the tag>`;
+   - `scripts/collect-changelog.py --version <version> --date <date of the tag>`: it puts the entries of
+     `changelog.d/`, after the items of a `## [Unreleased]` section if `CHANGELOG.md` still has one, into
+     `## [<version>] - <date>` under their headings, and removes the files (`scripts/collect-changelog.py` alone
+     prints the section without changing anything). Read the section and edit its wording in `CHANGELOG.md` if
+     needed;
+   - (a pull request merged after this one adds its file to `changelog.d/` too: step 4 collects it);
    - the places that name the version a user types or sees: `git grep -n '<previous version>' -- . ':!CHANGELOG.md'`
      (the examples that pin the action in `action.yml`, `docs/ci.md` and `examples/workflows/`, `docs/install.md`, the
      note at the top of both READMEs, sample output in the READMEs and `docs/getting-started.md`). Measurements made
@@ -43,15 +72,45 @@ calls.
 2. **Checks.** `swift build && swift test`, `scripts/verify-action.sh`,
    `scripts/verify-time-limit.sh`, `scripts/verify-fixture.sh <UDID> --select-tests reach --shared-process` on a
    simulator of your own (every expectation, N of N), and `scripts/make-release.sh`. Put the result lines in the pull
-   request; merge it when CI has passed.
-3. **The regressions.** On the merged `main`, before the tag: `gh workflow run regressions.yml --ref main`
-   (`scripts/verify-regressions.sh` for each fixture on GitHub's runners; they do not run for pull requests). Its job
+   request; merge it when CI has passed. The checks that take hours come in the next step, on the merged commit.
+3. **The regressions and the checks that take hours.** On the merged `main`, before the tag:
+   `gh workflow run regressions.yml --ref main`
+   (`scripts/verify-regressions.sh` for each fixture on GitHub's runners; they are not part of CI). Its job
    `regressions` must pass. Note the commit it checked (`gh run view <id> --json headSha`): the tag goes on that
    commit. If it fails, stop the release and find the pull request that broke it: the run's log names the fixture,
    the runs linked from the pull requests merged since the last release say which passed alone, and a run on a
-   branch at an older commit of `main` narrows it down. Merge the fix into `main` (its line in the CHANGELOG goes
-   under the new version) and run this step again.
-4. **The tag.** On the commit of step 3, the merged `main`:
+   branch at an older commit of `main` narrows it down. Merge the fix into `main` (its entry goes straight into the
+   new version's section of `CHANGELOG.md`, not into `changelog.d/`) and run this step again.
+
+   **The checks that take hours**, on the same commit, which pull requests do not run
+   ([CONTRIBUTING.md](../../CONTRIBUTING.md#before-a-release)): self-mutation on what changed since the last release,
+   the Muter fixtures both ways, the fixture with one process per mutant and with `--shared-process` with their
+   reports compared, the generated programs and the public corpus:
+
+   ```bash
+   gh workflow run checks.yml -f ref=<the commit> -f base=v<previous version> -f jobs=3 \
+     -f checks="$(scripts/checks-for-change.py --release-names)"
+   ```
+
+   (or `scripts/run-checks.py --base v<previous version> $(scripts/checks-for-change.py --release-names)` on a Mac
+   with a simulator runtime). Every check of the job summary must pass. Self-mutation runs in one job and has its 350
+   minutes; `StableKey.swift` alone takes about two hours. When the release changed many lines of the files that decide
+   verdicts, leave it out of the workflow's checks and run it on a Mac, which has no such limit, or in parts by file:
+   `scripts/self-mutation.sh --since v<previous version> <files>`; that script ends with 0 whatever survives, so a
+   Survived in its report counts as a failure, as in the check. If one fails, stop the release: the check's
+   log and the reports in the run's artifact say what differed, and `git log --oneline v<previous version>..<the
+   commit>` lists the pull requests to look among (those that changed the files the check is about first). Merge the
+   fix and run this step again, with the regressions.
+
+   **CI on the same commit.** Pull requests can be merged before `unit-tests` on macOS ran
+   ([CONTRIBUTING.md](../../CONTRIBUTING.md#from-a-branch-to-main), step 6), so every job of `ci.yml`, `unit-tests`
+   among them, must have passed on the commit of the tag: `gh run list --workflow ci.yml --commit <the commit>`, or `gh workflow run ci.yml --ref main`
+   when the run of the push is missing or was cancelled. If it fails, stop the release as above.
+4. **The tag.** On the commit of step 3, the merged `main`. `changelog.d/` must hold only its README there: an entry
+   of a pull request merged after the release pull request is collected into the same section with
+   `scripts/collect-changelog.py --version <version> --date <the same date>` in a small pull request, and step 3 runs
+   on its merge.
+
 
    ```bash
    git switch main && git pull --ff-only
@@ -60,11 +119,15 @@ calls.
 
    A tag that exists is never moved: the action and Homebrew download the archive of a tag, and a moved tag breaks
    them. If something is wrong after the tag, make the next patch version.
-5. **The workflow.** `gh run list --limit 3`, `gh run watch <id>`. Then `gh release view v<version>`: the nine files.
-   Download them and compare: `shasum -a 256 -c xcmutate-<version>-macos-universal.tar.gz.sha256` and the same for
-   the `.sha256` files of the three Linux archives, and `gh attestation verify <archive> --repo RyoHirota68/xcmutate
-   --source-ref refs/tags/v<version>` for each of the four archives. If the workflow
-   fails, stop and find out why; do not move the tag.
+5. **The workflow.** `gh run list --limit 3`, `gh run watch <id>`. Then `gh release view v<version>`: the nine files,
+   and `gh release view v<version> --json isImmutable`. Download them and compare: `shasum -a 256 -c
+   xcmutate-<version>-macos-universal.tar.gz.sha256` and the same for the `.sha256` files of the three Linux archives,
+   `gh attestation verify <archive> --repo RyoHirota68/xcmutate --source-ref refs/tags/v<version>` for each of the four
+   archives, and on an immutable release `gh release verify-asset v<version> <archive> --repo RyoHirota68/xcmutate`
+   for each of them (a copy with one byte added must fail). If the workflow fails, stop and find out why; do not move
+   the tag. A run that failed before publishing left a draft: run the failed jobs again (`gh run rerun <id> --failed`)
+   or start the workflow on the tag again, and it resumes the draft. A run that failed after publishing (the tap) can be
+   run again the same way: it checks the published files and changes nothing on the release.
 6. **The tap** (`RyoHirota68/homebrew-tap`). With the repository variable `HOMEBREW_TAP` and the secret
    `HOMEBREW_TAP_TOKEN` set, the workflow commits the formula itself. Otherwise put the `xcmutate.rb` of the release
    into `Formula/xcmutate.rb` of a clone of the tap, check that it names the archive of the tag and its SHA-256, commit
@@ -84,5 +147,5 @@ calls.
    brew uninstall xcmutate && brew untap RyoHirota68/tap
    ```
 
-8. **After the release.** A new `## [Unreleased]` section at the top of `CHANGELOG.md` collects the next changes.
-   The release notes come from `CHANGELOG.md`.
+8. **After the release.** The next changes are collected in `changelog.d/` until the next release; `CHANGELOG.md`
+   gets no new `## [Unreleased]` section. The release notes come from `CHANGELOG.md`.

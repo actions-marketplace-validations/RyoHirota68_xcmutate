@@ -8,7 +8,7 @@ import Testing
 @Suite("--runner swiftpm: reading swift test")
 struct SwiftPMRunnerTests {
     static func write(_ xctest: String?, _ testing: String?) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xcmutate-swiftpm-\(UUID().uuidString)")
+        let dir = Scratch.unique("xcmutate-swiftpm")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let xunit = dir.appendingPathComponent("tests.xml")
         if let xctest { try xctest.write(to: xunit, atomically: true, encoding: .utf8) }
@@ -205,7 +205,7 @@ struct SwiftPMReachTests {
     }
 
     @Test func suitesComeFromTheResultFiles() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xcmutate-suites-\(UUID().uuidString)")
+        let dir = Scratch.unique("xcmutate-suites")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let xctest = dir.appendingPathComponent("xctest.xml"), testing = dir.appendingPathComponent("swift-testing.xml")
         try SwiftPMRunnerTests.passingXCTest.write(to: xctest, atomically: true, encoding: .utf8)
@@ -260,6 +260,211 @@ struct SwiftPMLinuxLinesTests {
         #expect(SwiftPMResults.crashes(inLog: "error: Process '/home/u/My Pkg/.build/Debug-linux/LibPackageTests-test-runner Lib.Bar/testX' exited with unexpected signal code 5").xctests == ["Bar/testX()"])
     }
 
+    /// Swift Testing runs its tests side by side: when its process dies, many have started and not ended (#229)
+    static let crashLine = "error: Process '/tmp/work/DerivedData/SwiftPM/out/Products/Debug-linux-x86_64/LogicKitTests-test-runner --skip-build --parallel --testing-library swift-testing' exited with unexpected signal code 4"
+    static let runningTests = """
+    ◇ Test run started.
+    ◇ Suite DiscountTests started.
+    ◇ Test discountSteps(subtotal:expected:) started.
+    ◇ Test headOfEmptyIsMinusOne() started.
+    ◇ Test "Rounds half up" (aka 'roundsHalfUp()') started.
+    ◇ Test countUp() started.
+    ◇ Test case passing 1 argument subtotal → 1 (Swift.Int) to discountSteps(subtotal:expected:) started.
+    ✔ Test case passing 1 argument subtotal → 1 (Swift.Int) to discountSteps(subtotal:expected:) passed after 0.001 seconds.
+    ✔ Test discountSteps(subtotal:expected:) with 1 test case passed after 0.001 seconds.
+    ✘ Test countUp() recorded an issue at EdgeTests.swift:12:9: Expectation failed: 3 == 4
+    Swift/ContiguousArrayBuffer.swift:695: Fatal error: Index out of range
+    """
+
+    @Test func aSwiftTestingCrashNamesTheTestOnTheStackOfTheThreadThatCrashed() {
+        let backtrace = """
+
+        *** Signal 4: Backtracing from 0x7f0dce4ddbdf... done ***
+
+        *** Program crashed: Illegal instruction at 0x00007f0dce4ddbdf ***
+
+        Thread 4 "DispatchWorker" crashed:
+
+         0                  0x00007f0dce4ddbdf closure #1 in closure #1 in _assertionFailure(_:_:file:line:flags:) + 623 in libswiftCore.so
+         1 [ra]             0x00007f0dce4fc29d Array.subscript.getter + 124 in libswiftCore.so
+         2 [ra]             0x00007f0dce4fc29e Stack.countUp() + 20 in LogicKit.so
+         3 [ra]             0x00007f0dceafee18 EdgeTests.headOfEmptyIsMinusOne() + 1591 in LogicKitTests.so at /tmp/work/src/Tests/LogicKitTests/EdgeTests.swift:88:9
+         4 [ra]             0x00007f0dceaf5607 $s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_7__localfMu0_ #1 @Sendable (_:) in static EdgeTests.$s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_17Z2a2b0b9ea0f299fafMu_
+         5 [async]          0x00007f0dcd098e00 specialized static Runner._applyScopingTraits(for:testCase:_:) in libTesting.so
+
+        Thread 0 "LogicKitTests":
+
+        0      0x00007f0dccc2f4c6 EdgeTests.countUp() + 12 in LogicKitTests.so
+
+        """
+        let crashes = SwiftPMResults.crashes(inLog: Self.runningTests + backtrace + Self.crashLine)
+        // The tests that were running are kept beside the one named, for the run without mutants after the crash
+        let named = SwiftPMResults.summary(xctest: nil, crashedXCTests: [], testing: URL(fileURLWithPath: "/nonexistent/x-swift-testing.xml"),
+                                           log: Self.runningTests + backtrace + Self.crashLine)
+        #expect(named?.detection.tests == ["headOfEmptyIsMinusOne()"])
+        #expect(named?.runningAtCrash?.count == 3)
+        // `Stack.countUp()`, the code under test, has the name of the running test `countUp()`: only the frame that
+        // Swift Testing's thunk calls is the test
+        #expect(crashes.swiftTesting == ["headOfEmptyIsMinusOne()"])
+        #expect(crashes.swiftTestingRunning == ["headOfEmptyIsMinusOne()", "\"Rounds half up\" (aka 'roundsHalfUp()')", "countUp()"])
+        // A display name: its function is on the stack
+        let display = backtrace.replacingOccurrences(of: "EdgeTests.headOfEmptyIsMinusOne() + 1591", with: "RoundingTests.roundsHalfUp() + 1591")
+            .replacingOccurrences(of: "21headOfEmptyIsMinusOne", with: "12roundsHalfUp")
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + display + Self.crashLine).swiftTesting == ["\"Rounds half up\" (aka 'roundsHalfUp()')"])
+        // The macro's frames name another test than the frame above them (the test's own frame is missing, as when it
+        // was merged into a thunk that is not recognized): that frame is the code under test, and no test is named
+        let missing = backtrace.replacingOccurrences(of: "0x00007f0dceafee18 EdgeTests.headOfEmptyIsMinusOne() + 1591 in LogicKitTests.so at /tmp/work/src/Tests/LogicKitTests/EdgeTests.swift:88:9", with: "[thunk] 0x00007f0dceafee18 $s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOneyyKFTATQ0_ in LogicKitTests.so")
+        #expect(missing != backtrace)
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + missing + Self.crashLine).swiftTesting.isEmpty)
+        // A demangled frame of the macro names the test as well
+        let demangled = backtrace.replacingOccurrences(of: "$s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_7__localfMu0_", with: "peer macro @Test expansion #1 of headOfEmptyIsMinusOne in EdgeTests")
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + demangled + Self.crashLine).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        #expect(SwiftPMResults.macroFrameNames(" 4 $s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_", function: "headOfEmptyIsMinusOne()"))
+        #expect(!SwiftPMResults.macroFrameNames(" 4 $s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_", function: "countUp()"))
+        #expect(!SwiftPMResults.macroFrameNames(" 4 $s1T7countUp21countUpAndDownAgainXyz4TestfMp_", function: "countUpAndDown()"))
+        // Words that the mangling took from the names before: `04EdgeC0` is `EdgeTests`, `0a4CartB0` is `emptyCartTotal`
+        // after `ShopTests` and `CartTests` (words `Shop`, `Tests`, `Cart`; `empty` and `Total` are new)
+        #expect(SwiftPMResults.mangledIdentifiers("13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_") == ["LogicKitTests", "EdgeTests", "headOfEmptyIsMinusOne", "Test"])
+        #expect(SwiftPMResults.mangledIdentifiers("9ShopTests04CartB0V05emptyC5Total4TestfMp_") == ["ShopTests", "CartTests", "emptyCartTotal", "Test"])
+        #expect(SwiftPMResults.macroFrameNames(" 4 $s9ShopTests04CartB0V05emptyC5Total4TestfMp_7__localfMu0_", function: "emptyCartTotal()"))
+        #expect(!SwiftPMResults.macroFrameNames(" 4 $s9ShopTests04CartB0V05emptyC5Total4TestfMp_7__localfMu0_", function: "emptyCart()"))
+        // Frames of the macro that name no test of the run (a name in Punycode, kept encoded) leave the frame above
+        // them to decide only when one test is running
+        #expect(SwiftPMResults.mangledIdentifiers("9ShopTests04CartB0V0011_abc_def12340a5TotalB0") == ["ShopTests", "CartTests", "abc_def1234", "ShopTotalTests"])
+        let punycode = backtrace.replacingOccurrences(of: "21headOfEmptyIsMinusOne4TestfMp_", with: "0011ow1a1b2c3dx4TestfMp_")
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + punycode + Self.crashLine).swiftTesting.isEmpty)
+        #expect(SwiftPMResults.crashes(inLog: "◇ Test headOfEmptyIsMinusOne() started.\n" + punycode + Self.crashLine).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        // A private test: its file's discriminator follows its name
+        let privateTest = backtrace.replacingOccurrences(of: "21headOfEmptyIsMinusOne4TestfMp_", with: "21headOfEmptyIsMinusOne33_7C834A6FDB2C0401E308917983F6680ELL4TestfMp_")
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + privateTest + Self.crashLine).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        #expect(SwiftPMResults.macroFrameNames(" 4 peer macro @Test expansion #1 of (emptyCartTotal in _7C834A6FDB2C0401E308917983F6680E) in ShopTests.CartTests", function: "emptyCartTotal()"))
+        #expect(SwiftPMResults.macroFrameNames(" 4 $s9ShopTests04CartB0V05emptyC5Total33_7C834A6FDB2C0401E308917983F6680ELL4TestfMp_", function: "emptyCartTotal()"))
+        #expect(!SwiftPMResults.macroFrameNames(" 4 peer macro @Test expansion #1 of countUpAndDown in EdgeTests", function: "countUp()"))
+        // Only the declaration that `@Test` is attached to: not the suite, nor the frames of another peer macro
+        #expect(!SwiftPMResults.macroFrameNames(" 4 $s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_", function: "EdgeTests()"))
+        #expect(!SwiftPMResults.macroFrameNames(" 4 $s8LogicKit5StackV7countUp7MockablefMp_", function: "countUp()"))
+        #expect(!SwiftPMResults.macroFrameNames(" 4 peer macro @Mockable expansion #1 of countUp in Stack", function: "countUp()"))
+        // A test of the same base name with other labels: the macro's frames do not tell which of them it was
+        let labels = "◇ Test headOfEmptyIsMinusOne() started.\n◇ Test headOfEmptyIsMinusOne(x:) started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: labels).swiftTesting.isEmpty)
+        // The test with other labels ended: the running one is named
+        let ended = "◇ Test headOfEmptyIsMinusOne(x:) started.\n✔ Test headOfEmptyIsMinusOne(x:) passed after 0.1 seconds.\n◇ Test headOfEmptyIsMinusOne() started.\n◇ Test countUp() started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: ended).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        // A test of another suite with a display name and the same function ended: the running one is named
+        let displayEnded = "◇ Test \"Head\" (aka 'headOfEmptyIsMinusOne()') started.\n✔ Test \"Head\" (aka 'headOfEmptyIsMinusOne()') passed after 0.1 seconds.\n◇ Test headOfEmptyIsMinusOne() started.\n◇ Test countUp() started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: displayEnded).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        // A thread without Swift Testing's thunk (an XCTest process's backtrace, printed with -v) names no test
+        let xctest = """
+        *** Program crashed: Illegal instruction at 0x00007f0dce4ddbdf ***
+
+        Thread 1 "LogicKitPackag" crashed:
+
+        0 [ra] 0x00007f0dce4fc29d EdgeXCTests.countUp() + 12 in LogicKitPackageTests.xctest
+        1 [ra] 0x00007f0dce4fc29e @objc EdgeXCTests.countUp() in LogicKitPackageTests.xctest
+
+        """
+        let none = SwiftPMResults.crashes(inLog: Self.runningTests + "\n" + xctest + Self.crashLine)
+        #expect(none.swiftTesting.isEmpty)
+        #expect(none.swiftTestingRunning.count == 3)
+        // A frame of another peer macro (a mock) between the test and the crash: the test is the frame above the
+        // outermost run of such frames
+        let mock = backtrace.replacingOccurrences(of: "Stack.countUp() + 20 in LogicKit.so",
+                                                  with: "$s8LogicKit9StackMockV5fetchyyF7MockablefMp_ + 8 in LogicKitTests.so\n         2 [ra]             0x1 EdgeTests.countUp() + 3 in LogicKitTests.so")
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + mock + Self.crashLine).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        // Source lines below a frame, frames left out, and thunks between the test and the macro's frames
+        let sources = backtrace
+            .replacingOccurrences(of: "in LogicKit.so\n", with: "in LogicKit.so at /tmp/work/src/Sources/LogicKit/Stack.swift:12:5\n\n            11│   func countUp() {\n            12│     items[3]\n              │          ▲\n            13│   }\n\n...\n")
+            .replacingOccurrences(of: "         4 [ra]             0x00007f0dceaf5607 $s13", with: "         4 [ra] [thunk]     0x1 partial apply for closure #1 in EdgeTests.x\n         4 [ra]             0x00007f0dceaf5607 $s13")
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + sources + Self.crashLine).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        // More backtraces than processes that died: a test printed one, and no test is named
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + backtrace + backtrace + Self.crashLine).swiftTesting.isEmpty)
+        // The backtrace shows a test that is not running: no test is named, also when one test is running
+        let other = "◇ Test countUp() started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: other).swiftTesting.isEmpty)
+        let summary = SwiftPMResults.summary(xctest: nil, crashedXCTests: [], testing: URL(fileURLWithPath: "/nonexistent/x-swift-testing.xml"), log: other)
+        #expect(summary?.runningAtCrash == ["countUp()"])
+        #expect(summary?.failures.first?.message.hasSuffix("while 1 of its tests was running (countUp()); its output does not tell that it crashed") == true)
+        // Frames left out next to the test's (a deep recursion): the frame above the macro's is not known to be the test
+        let recursion = """
+        *** Program crashed: Bad pointer dereference at 0x00007ffd8b1a4ff8 ***
+
+        Thread 4 "DispatchWorker" crashed:
+
+         0 [ra]             0x00007f0dce4fc29e Stack.countUp() + 20 in LogicKit.so
+         1 [ra]             0x00007f0dce4fc29e Stack.countUp() + 20 in LogicKit.so
+        ...
+        52 [ra]             0x00007f0dceaf5607 $s13LogicKitTests04EdgeC0V21headOfEmptyIsMinusOne4TestfMp_7__localfMu0_ #1 @Sendable (_:) in static EdgeTests.x
+        53 [async]          0x00007f0dcd098e00 specialized static Runner._applyScopingTraits(for:testCase:_:) in libTesting.so
+
+        """
+        #expect(SwiftPMResults.crashes(inLog: Self.runningTests + recursion + Self.crashLine).swiftTesting.isEmpty)
+        // Two running tests with the function's name (in two suites): neither is named
+        let twice = "◇ Test headOfEmptyIsMinusOne() started.\n◇ Test \"Head of empty\" (aka 'headOfEmptyIsMinusOne()') started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: twice).swiftTesting.isEmpty)
+        // The test's frame merged into a thunk, above it the code under test with the name of another running test:
+        // the macro's frames name the test of the thunk
+        let merged = backtrace.replacingOccurrences(of: "EdgeTests.headOfEmptyIsMinusOne() + 1591", with: "partial apply for EdgeTests.headOfEmptyIsMinusOne() + 1591")
+        let mergedLog = "◇ Test headOfEmptyIsMinusOne() started.\n◇ Test countUp() started.\n" + merged + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: mergedLog).swiftTesting == ["headOfEmptyIsMinusOne()"])
+        // A running test with a display name without its function: the backtrace is not compared
+        let mixed = "◇ Test headOfEmptyIsMinusOne() started.\n◇ Test \"Counts up\" started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: mixed).swiftTesting.isEmpty)
+        // A test whose name begins with `run`
+        #expect(SwiftPMResults.crashes(inLog: "◇ Test runsBackwards() started.\n" + Self.crashLine).swiftTesting == ["runsBackwards()"])
+        #expect(SwiftPMResults.crashes(inLog: "◇ Test run with 5 tests in 2 suites started.\n◇ Test runsBackwards() started.\n" + Self.crashLine).swiftTesting == ["runsBackwards()"])
+        // The only running test has a display name without its function, and the backtrace shows another test that started
+        let another = "◇ Test \"Head of empty\" started.\n◇ Test headOfEmptyIsMinusOne() started.\n✔ Test headOfEmptyIsMinusOne() passed after 0.1 seconds.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: another).swiftTesting.isEmpty)
+        let sameName = "◇ Test headOfEmptyIsMinusOne() started.\n◇ Test headOfEmptyIsMinusOne() started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: sameName).swiftTesting.isEmpty)
+        // The only running test has a display name without its function (no -v): it is the one that crashed
+        let unnamed = "◇ Test \"Head of empty\" started.\n" + backtrace + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: unnamed).swiftTesting == ["\"Head of empty\""])
+    }
+
+    @Test func oneEndOfATestNameOfTwoSuitesEndsOneOfThem() {
+        let log = """
+        ◇ Test initialState() started.
+        ◇ Test initialState() started.
+        ◇ Test other() started.
+        ✔ Test initialState() passed after 0.001 seconds.
+        ✔ Test other() passed after 0.001 seconds.
+        \(Self.crashLine)
+        """
+        // The name that stays open was started twice: it does not tell which suite's test it is
+        #expect(SwiftPMResults.crashes(inLog: log).swiftTesting.isEmpty)
+        #expect(SwiftPMResults.crashes(inLog: log).swiftTestingRunning == ["initialState()"])
+    }
+
+    @Test func aSwiftTestingCrashWithSeveralRunningTestsAndNoBacktraceNamesNone() throws {
+        let log = Self.runningTests + "\n" + Self.crashLine
+        let crashes = SwiftPMResults.crashes(inLog: log)
+        #expect(crashes.swiftTesting.isEmpty)
+        #expect(crashes.swiftTestingRunning.count == 3)
+        let summary = try #require(SwiftPMResults.summary(xctest: nil, crashedXCTests: [], testing: URL(fileURLWithPath: "/nonexistent/x-swift-testing.xml"), log: log))
+        #expect(summary.hasCrash)
+        #expect(summary.detection.tests.isEmpty)
+        let judged = Judgement.classify(exitStatus: 1, timedOut: false, summary: summary, activated: true, timeout: 60, runnerErrorPattern: nil, baseline: nil)
+        #expect(judged.status == .crash)
+        #expect(judged.killedBy.isEmpty)
+        #expect(summary.runningAtCrash == ["headOfEmptyIsMinusOne()", "\"Rounds half up\" (aka 'roundsHalfUp()')", "countUp()"])
+        #expect(judged.detail == "crashed: the Swift Testing process exited with an unexpected signal while 3 of its tests were running (headOfEmptyIsMinusOne(), \"Rounds half up\" (aka 'roundsHalfUp()'), countUp()); its output does not tell which of them crashed")
+        // One running test is the one that crashed
+        let one = "◇ Test headOfEmptyIsMinusOne() started.\n" + Self.crashLine
+        #expect(SwiftPMResults.crashes(inLog: one).swiftTesting == ["headOfEmptyIsMinusOne()"])
+    }
+
+    @Test func aFrameNamesATestByItsWholeFunction() {
+        #expect(SwiftPMResults.frameNames(" 4 [ra]  0x1 Suite.f() + 12 in T.so", function: "f()"))
+        #expect(SwiftPMResults.frameNames(" 4 [ra]  0x1 closure #1 in Suite.f(x:)", function: "f(x:)"))
+        #expect(SwiftPMResults.frameNames(" 4 [ra]  0x1 f() + 12 in T.so", function: "f()"))
+        #expect(!SwiftPMResults.frameNames(" 4 [ra]  0x1 Suite.af() + 12 in T.so", function: "f()"))
+        #expect(!SwiftPMResults.frameNames(" 4 [ra]  0x1 Suite.f().getter + 12 in T.so", function: "f()"))
+        #expect(SwiftPMResults.swiftTestingFunction("\"A (b) c\" (aka 'g(x:)')") == "g(x:)")
+        #expect(SwiftPMResults.swiftTestingFunction("g(x:)") == "g(x:)")
+        #expect(SwiftPMResults.swiftTestingFunction("\"A (b) c\"") == nil)
+    }
+
     @Test func linuxFailureMessages() {
         let log = #"/tmp/work2/src/Tests/LogicKitTests/EdgeXCTests.swift:10: error: EdgeXCTests.testCountUp : XCTAssertEqual failed: ("4") is not equal to ("3") -"#
         #expect(SwiftPMResults.failureMessages(inLog: log).xctest == ["EdgeXCTests/testCountUp()": #"XCTAssertEqual failed: ("4") is not equal to ("3")"#])
@@ -280,7 +485,7 @@ struct SwiftPMLinuxLinesTests {
     @Test func testProductsOfEachLayout() throws {
         let fm = FileManager.default
         func scratch(_ files: [String]) throws -> URL {
-            let root = fm.temporaryDirectory.appendingPathComponent("xcmutate-products-\(UUID().uuidString)")
+            let root = Scratch.unique("xcmutate-products")
             for file in files {
                 let url = root.appendingPathComponent(file)
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -371,6 +576,65 @@ struct SwiftPMUnjudgedExitTests {
         let killed = Judgement.classify(Self.observation(driver: "swift test", summary: failed), baseline: BaselineEvidence(testCount: 244, passedTests: 244, skippedTests: 0))
         #expect(killed.status == .killed)
         #expect(killed.detail?.contains("printed last") == false)
+    }
+
+    /// The end of a run on Linux (Swift 6.4) in which a mutant removed the guard of a recursion's depth and a Swift
+    /// Testing test recursed without a bound: the test started and never ended, the rest passed, and `swift test`
+    /// exited with status 1 without SwiftPM's line about a signal and without Swift Testing's summary.
+    static let overflowLog = """
+    ◇ Test run started.
+    ↳ Testing Library Version: 6.4.4 (e8fb4ac7ece3c3e)
+    ◇ Suite "URL Encoded Form Tests" started.
+    ◇ Test "Test Heavily Nested Array Parsing" started.
+    ◇ Test "Test Custom Encode" started.
+    ◇ Test case passing 1 argument value → "a" to "Test Raw Enum" started.
+    ◇ Test "Test Raw Enum" started.
+    ◇ Test decodesFlags() started.
+    ✔ Test "Test Custom Encode" passed after 0.013 seconds.
+    ✔ Test "Test Raw Enum" passed after 0.013 seconds.
+    ✔ Test decodesFlags() passed after 0.013 seconds.
+    2026-12-22T03:11:58+0000 info: method=POST path=/json [Vapor] Request
+    ✔ Suite "Content Tests" passed after 0.038 seconds.
+    Note: Some test targets reported failures:
+      - VaporTests (Swift Testing)
+    """
+
+    @Test func theTestsThatStartedAndDidNotEndAreRead() {
+        #expect(SwiftPMResults.unfinishedSwiftTesting(inLog: Self.overflowLog) == ["\"Test Heavily Nested Array Parsing\""])
+        // Without a line that the process died from a signal, it is not a crash
+        #expect(SwiftPMResults.crashes(inLog: Self.overflowLog).crashed == false)
+        #expect(SwiftPMResults.crashes(inLog: Self.overflowLog).swiftTesting.isEmpty)
+        #expect(SwiftPMResults.unfinishedSwiftTesting(inLog: "◇ Test a() started.\n✘ Test a() failed after 0.001 seconds with 1 issue.\n").isEmpty)
+        #expect(SwiftPMResults.unfinishedSwiftTesting(inLog: Self.log) == ["makeNames_interpolations()"])
+        // Only before Swift Testing's summary: after it, the process ran to its end
+        #expect(SwiftPMResults.unfinishedSwiftTestingBeforeSummary(inLog: Self.overflowLog) == ["\"Test Heavily Nested Array Parsing\""])
+        #expect(SwiftPMResults.unfinishedSwiftTestingBeforeSummary(inLog: Self.overflowLog
+            + "\n\u{2718} Test run with 4 tests in 1 suite failed after 0.040 seconds with 1 issue.\n").isEmpty)
+        #expect(SwiftPMResults.unfinishedSwiftTestingBeforeSummary(inLog: Self.overflowLog
+            + "\n\u{2714} Test run with 4 tests in 1 suite passed after 0.040 seconds.\n").isEmpty)
+    }
+
+    /// The tests that were running when the process ended are named in the detail, which stays a RunnerError: exit(1)
+    /// in a test gives the same lines.
+    @Test func theDetailNamesTheSwiftTestingTestsThatDidNotEnd() {
+        var o = Self.observation(driver: "swift test")
+        o.lastOutput = SwiftPMResults.lastOutput(Self.overflowLog)
+        o.unfinishedSwiftTesting = SwiftPMResults.unfinishedSwiftTesting(inLog: Self.overflowLog)
+        let result = Judgement.classify(o, baseline: BaselineEvidence(testCount: 99, passedTests: 99, skippedTests: 0))
+        #expect(result.status == .runnerError)
+        #expect(result.killedBy.isEmpty)
+        #expect(result.detail == "swift test exited with status 1 and no test failures were recorded; the Swift Testing process ended during \"Test Heavily Nested Array Parsing\", without SwiftPM's line about a signal (as after exit() in the tested code, or a stack overflow on Linux); it printed last: \"2026-12-22T03:11:58+0000 info: method=POST path=/json [Vapor] Request\"; log: /work/logs/mutant-15-run2.log")
+        o.unfinishedSwiftTesting = ["a()", "b()", "c()"]
+        #expect(Judgement.classify(o, baseline: nil).detail?.contains("ended during a(), b() and c(), without") == true)
+        o.unfinishedSwiftTesting = (1...10).map { "t\($0)()" }
+        #expect(Judgement.classify(o, baseline: nil).detail?.contains("ended during t1(), t2(), t3(), t4(), t5(), t6(), t7(), t8(), t9() and t10(), without") == true)
+        o.unfinishedSwiftTesting = (1...13).map { "t\($0)()" }
+        #expect(Judgement.classify(o, baseline: nil).detail?.contains("ended during t1(), t2(), t3(), t4(), t5(), t6(), t7(), t8(), t9(), t10() and 3 more, without") == true)
+        // A failed test is evidence: Killed, and nothing about the tests that did not end
+        let failed = TestSummary(result: "Failed", totalTestCount: 99, passedTests: 98, failedTests: 1, skippedTests: 0, expectedFailures: 0,
+                                 failures: [TestSummary.Failure(test: "S/t()", message: "Expectation failed")])
+        o.summary = failed
+        #expect(Judgement.classify(o, baseline: nil).detail?.contains("ended during") == false)
     }
 }
 
@@ -594,7 +858,7 @@ struct SwiftPMConsoleTests {
     }
 
     @Test func theSummaryOfACrashNamesTheTestThatWasRunning() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("xcmutate-console-\(UUID().uuidString)")
+        let dir = Scratch.unique("xcmutate-console")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let reading = SwiftPMResults.ConsoleReading.crashed([SwiftPMResults.Case(classname: "ProbeTests.ATests", name: "test1Pass", failure: nil, skipped: false)],
@@ -807,6 +1071,75 @@ struct SwiftPMUnfinishedTests {
         #expect(SwiftPMResults.parallelSummary(xctest: failing, testing: testing, log: progress + runner + Self.output("") + "\n" + Self.output("", ended: false)).summary?.hasCrash == true)
     }
 
+    /// Swift 6.4 on Linux runs the Swift Testing tests of each test target in a process of its own. When one of them
+    /// dies, the result file made from theirs is complete and holds the other targets' tests only (seen in a package
+    /// with two test targets, `ATests` and `BTests`, in which a test of `ATests` read `[][0]`).
+    @Test func aCrashOfTheSwiftTestingProcessOfOneOfSeveralTargetsIsACrash() throws {
+        let xctest = try SwiftPMRunnerTests.write("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <testsuites>
+        <testsuite name="TestResults" errors="0" tests="0" failures="0" time="0.0">
+        </testsuite>
+        </testsuites>
+        """, nil)
+        let testing = SwiftPMResults.swiftTestingFile(for: xctest)
+        defer { try? FileManager.default.removeItem(at: testing) }
+        func merged(_ classnames: [String]) throws {
+            let cases = classnames.enumerated().map { "<testcase classname=\"\($0.element)\" name=\"t\($0.offset)()\" time=\"0.0003\"/>" }
+            try (["<testsuites>", "<testsuite name=\"TestResults\" errors=\"0\" tests=\"\(cases.count)\" failures=\"0\" skipped=\"0\" time=\"0.001\">"]
+                 + cases + ["</testsuite>", "</testsuites>"]).joined(separator: "\n").write(to: testing, atomically: true, encoding: .utf8)
+        }
+        func line(_ target: String) -> String {
+            "error: Process '/w/.build/x86_64-unknown-linux-gnu/debug/\(target)-test-runner --skip-build --parallel -v --xunit-output /tmp/swiftpm-test-output-.H4QUH0/xunit-1-\(target).xml --testing-library swift-testing' exited with unexpected signal code 4"
+        }
+        let log = """
+        \u{25C7} Test a1() started.
+        \u{25C7} Test a2() started.
+        Swift/ContiguousArrayBuffer.swift:695: Fatal error: Index out of range
+        *** Program crashed: Illegal instruction at 0x0000 ***
+        \(line("ATests"))
+        \u{25C7} Test b1() started.
+        \u{2714} Test b1() passed after 0.001 seconds.
+        \u{2714} Test run with 1 test in 1 suite passed after 0.003 seconds.
+        """
+        #expect(SwiftPMResults.swiftTestingTarget(ofCrashLine: Substring(line("ATests"))) == "ATests")
+        // The module of a target whose name is not an identifier
+        #expect(SwiftPMResults.swiftTestingTarget(ofCrashLine: Substring(line("My-Tests"))) == "My_Tests")
+        #expect(SwiftPMResults.swiftTestingTarget(ofCrashLine: Substring(line("2Tests"))) == "_2Tests")
+        #expect(SwiftPMResults.swiftTestingTarget(ofCrashLine: "error: Process '/x/swiftpm-testing-helper --testing-library swift-testing' exited with unexpected signal code 11") == nil)
+        try merged(["BTests", "BTests.Suite"])
+        let both: Set<String> = ["ATests", "BTests"]
+        let crashed = try #require(SwiftPMResults.parallelSummary(xctest: xctest, testing: testing, log: log, testingModules: both).summary)
+        #expect(crashed.hasCrash && crashed.failedTests > 0)
+        #expect(crashed.failures.first?.message.contains("Swift Testing process") == true)
+        // ATests's Swift Testing tests are not known to have run without mutants (or this run does not select them):
+        // its tests would be missing from the file anyway, and the line can be a test's
+        #expect(SwiftPMResults.parallelSummary(xctest: xctest, testing: testing, log: log, testingModules: ["BTests"]).summary?.hasCrash == false)
+        // ATests's process ran to its end: its tests are in the file, and the line is one that a test printed
+        try merged(["ATests", "BTests"])
+        #expect(SwiftPMResults.parallelSummary(xctest: xctest, testing: testing, log: log, testingModules: both).summary?.hasCrash == false)
+        try merged(["ATests.Suite", "BTests"])
+        #expect(SwiftPMResults.parallelSummary(xctest: xctest, testing: testing, log: log, testingModules: both).summary?.hasCrash == false)
+        // Cut off (Swift 6.3, one process for all targets): as before
+        try "<testsuites>\n".write(to: testing, atomically: true, encoding: .utf8)
+        #expect(SwiftPMResults.parallelSummary(xctest: xctest, testing: testing, log: log).summary?.hasCrash == true)
+        // The tests of a result file that is complete, by module, as `swift test --filter` names them; none of one that
+        // is cut off
+        #expect(SwiftPMResults.testsOfCompleteFile(testing).isEmpty)
+        try merged(["ATests.Suite", "BTests"])
+        let tests = SwiftPMResults.testsOfCompleteFile(testing)
+        #expect(tests == ["ATests": ["ATests.Suite/t0()"], "BTests": ["BTests.t1()"]])
+        // The targets of which a run selects one of these tests: --select-tests reach narrows to XCTest's class in
+        // ATests, which leaves out every Swift Testing test of ATests
+        #expect(Xcode.selectedModules(tests, only: [], skip: []) == both)
+        #expect(Xcode.selectedModules(tests, only: ["ATests/XCTSuite/testX", "BTests/t1()"], skip: []) == ["BTests"])
+        #expect(Xcode.selectedModules(tests, only: ["ATests/Suite"], skip: []) == ["ATests"])
+        #expect(Xcode.selectedModules(tests, only: ["ATests"], skip: []) == ["ATests"])
+        #expect(Xcode.selectedModules(tests, only: [], skip: ["ATests/Suite"]) == ["BTests"])
+        #expect(Xcode.selectedModules(tests, only: [], skip: ["BTests"]) == ["ATests"])
+        #expect(Xcode.selectedModules(["ATests": ["ATests.Suite/t0()", "ATests.Suite/t2()"]], only: [], skip: ["ATests/Suite/t0()"]) == ["ATests"])
+    }
+
     /// SwiftPM joins a process's standard output and standard error: XCTest's suite line can follow a test's text on
     /// the same line
     @Test func aSuiteLineAfterATestsTextCounts() {
@@ -820,7 +1153,7 @@ struct SwiftPMUnfinishedTests {
     /// `--test-arg --no-parallel` after the tool's `--parallel`: SwiftPM writes no result file for XCTest, and the
     /// outputs are not read (XCTest ran in one process)
     @Test func withoutXCTestsResultFileTheOutputsAreNotRead() throws {
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("absent-\(UUID().uuidString)/tests.xml")
+        let missing = Scratch.unique("absent", suffix: "/tests.xml")
         let log = "Test Suite 'All tests' started at 2026-12-22 08:30:00.000.\nTest Suite 'All tests' passed at 2026-12-22 08:30:00.100.\n\t Executed 2 tests, with 0 failures (0 unexpected) in 0.001 (0.002) seconds"
         #expect(SwiftPMResults.parallelSummary(xctest: missing, testing: SwiftPMResults.swiftTestingFile(for: missing), log: log).noEvidence == nil)
     }
