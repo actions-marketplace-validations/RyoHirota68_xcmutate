@@ -62,12 +62,33 @@ struct ControlRunTests {
     /// A project with two suites of two tests each. Each mutant is reached by the tests of one suite. State that a
     /// run leaves on the destination fails one test of suite B the next time that test runs, which removes it.
     final class Project: MutantRunning, @unchecked Sendable {
-        enum Behaviour { case passes, fails, failsAndLeavesStateForB, hangs, failsOnlyWhenEveryTestRuns, startsSlowlyOnce, neverStarts, failsOnlyWhenNarrowed, failsOnceWhenEveryTestRuns }
+        enum Behaviour {
+            case passes, fails, failsAndLeavesStateForB, hangs, failsOnlyWhenEveryTestRuns, startsSlowlyOnce, neverStarts, failsOnlyWhenNarrowed, failsOnceWhenEveryTestRuns
+            /// The host ends in a test of the mutant's suite while B/two() is running too (as Swift Testing reports it).
+            case crashesWhileBRuns
+            /// The tests pass, but the switch was not evaluated as active.
+            case notActivated
+            /// xcodebuild ends without a test result (RunnerError), and the next run without mutants fails once.
+            case runnerErrorThenControlFails
+            /// The tests pass, and the run leaves a file in `leftoversRoot`.
+            case passesAndLeavesAFile
+        }
         /// How often each mutant was run.
         var runs: [Int: Int] = [:]
         let lock = NSLock()
         var behaviours: [Int: Behaviour] = [:]
         var suites: [Int: String] = [:]
+        /// Mutants that the tests of both suites reach: narrowing to them is the whole selection.
+        var everySuite: Set<Int> = []
+        /// Where `passesAndLeavesAFile` and `leavesInTheWorkCopy` write.
+        var leftoversRoot: URL?
+        /// What each run of a mutant leaves in `leftoversRoot`, whatever its behaviour: a file, or (not removable) a
+        /// directory with a file in it that the run makes read-only, so that the directory cannot be removed.
+        var leavesInTheWorkCopy: [Int: (name: String, removable: Bool)] = [:]
+        /// Each run without mutants that passes writes this file into `leftoversRoot`.
+        var passingControlsLeave: String?
+        /// The next run without mutants fails (A/one()).
+        var failNextControl = false
         var leftoverForB = false
         /// What a run leaves for B is removed only by a run in which suite A runs too (A cleans up, B does not).
         var onlyARemovesTheLeftover = false
@@ -97,6 +118,11 @@ struct ControlRunTests {
                 reach.suites[id] = [suite]
                 reach.tests[id] = ["\(suite)/one()", "\(suite)/two()"]
             }
+            for id in everySuite {
+                reach.reached.insert(id)
+                reach.suites[id] = ["A", "B"]
+                reach.tests[id] = ["A/one()", "B/one()"]
+            }
             return ReachSelector(reach: reach, suites: Self.infos, totalTestCount: 4)
         }
 
@@ -119,6 +145,16 @@ struct ControlRunTests {
             if fullConfirmation, runs[mutant.id] == 2 { suite = nil }
             if bNeedsA, suite == "B", bAloneFailures >= 3 { suite = nil }
             log.append("m\(mutant.id)" + (suite == nil && suites[mutant.id] != nil ? ":all" : ""))
+            if let leftoversRoot, let left = leavesInTheWorkCopy[mutant.id] {
+                let path = leftoversRoot.appendingPathComponent(left.name)
+                if left.removable {
+                    FileManager.default.createFile(atPath: path.path, contents: Data())
+                } else if !FileManager.default.fileExists(atPath: path.path) {
+                    try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+                    FileManager.default.createFile(atPath: path.appendingPathComponent("inside").path, contents: Data())
+                    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path.path)
+                }
+            }
             var failed: String?
             if bNeedsA, suite == "B" { failed = "B/one()" }
             if leftoverForB, suite == nil || suite == "B" {
@@ -142,6 +178,22 @@ struct ControlRunTests {
                     stopped.stoppedBeforeTests = true
                     return (stopped, "log")
                 }
+            case .crashesWhileBRuns:
+                var summary = TestSummary(result: "Failed", totalTestCount: 2, passedTests: 1, failedTests: 1, skippedTests: 0, expectedFailures: 0,
+                                          failures: [.init(test: "\(suite ?? "A")/one()", message: "Crash: the test host crashed")])
+                summary.runningAtCrash = ["B/two()"]
+                return (MutantObservation(key: mutant.key, id: mutant.id, attempt: attempt, exitStatus: 65, timedOut: false, summary: summary, activated: true,
+                                          runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60), "log")
+            case .notActivated:
+                var inactive = observation(mutant, attempt: attempt, failed: nil, tests: suite == nil ? 4 : 2)
+                inactive.activated = false
+                return (inactive, "log")
+            case .runnerErrorThenControlFails:
+                failNextControl = true
+                return (MutantObservation(key: mutant.key, id: mutant.id, attempt: attempt, exitStatus: 1, timedOut: false, summary: nil, activated: true,
+                                          runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60), "log")
+            case .passesAndLeavesAFile:
+                if let leftoversRoot { FileManager.default.createFile(atPath: leftoversRoot.appendingPathComponent("m\(mutant.id).out").path, contents: Data()) }
             case .hangs:
                 return (MutantObservation(key: mutant.key, id: mutant.id, attempt: attempt, exitStatus: -1, timedOut: true, summary: nil, activated: true,
                                           runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60), "log")
@@ -154,6 +206,10 @@ struct ControlRunTests {
             defer { lock.unlock() }
             log.append("c" + (only.map { ":" + $0.joined(separator: "+") } ?? ""))
             if controlsStopPassing { return (false, ["A/one()"], "log", 0.1) }
+            if failNextControl {
+                failNextControl = false
+                return (false, ["A/one()"], "log", 0.1)
+            }
             let failedTest = controlFailuresNameNoTest ? [] : ["B/two()"]
             if bNeedsA, let only, only.contains("T/B"), !only.contains("T/A") {
                 bAloneFailures += 1
@@ -167,13 +223,17 @@ struct ControlRunTests {
                 leftoverForB = false
                 return (false, failedTest, "log", 0.1)
             }
+            if let leftoversRoot, let passingControlsLeave {
+                FileManager.default.createFile(atPath: leftoversRoot.appendingPathComponent(passingControlsLeave).path, contents: Data())
+            }
             return (true, [], "log", 0.1)
         }
     }
 
     private func run(_ project: Project, mutants count: Int, confirmation: KillConfirmation = .auto, resuming earlier: URL? = nil,
-                     runner: TestRunner = .xcodebuild, in directory: URL) throws -> MutantExecutor {
-        var xcode = XcodeOptions(container: [], scheme: "S", destination: "platform=macOS", testPlan: nil, extraBuildArguments: [],
+                     runner: TestRunner = .xcodebuild, destination: String = "platform=macOS", restore: SimulatorRestore? = nil,
+                     leftovers: WorkCopyLeftovers? = nil, progress: MutantExecutor.ProgressSink = .standard, in directory: URL) throws -> MutantExecutor {
+        var xcode = XcodeOptions(container: [], scheme: "S", destination: destination, testPlan: nil, extraBuildArguments: [],
                                  extraTestArguments: [], onlyTesting: [], skipTesting: [], buildSettings: [])
         xcode.runner = runner
         var config = RunConfiguration(root: directory, files: [], changedLines: nil, onlyKeys: [], xcode: xcode, prepareCommand: nil,
@@ -190,8 +250,8 @@ struct ControlRunTests {
         let executor = MutantExecutor(
             inputs: .init(session: RunSession(config: config), config: config, journal: journal, xctestrun: directory.appendingPathComponent("none.xctestrun"),
                           xcode: invocation, evidence: BaselineEvidence(testCount: 4, passedTests: 4, skippedTests: 0), selector: project.selector, timeout: 60,
-                          baselineTimeout: 60, shared: nil, switchCount: count, confirmation: confirmation, sharedDestination: false,
-                          recheckSurvivors: project.recheck, runner: project),
+                          baselineTimeout: 60, shared: nil, switchCount: count, confirmation: confirmation, restore: restore, sharedDestination: false,
+                          recheckSurvivors: project.recheck, runner: project, leftovers: leftovers, cleanupProgress: progress),
             workers: [MutantExecutor.Worker(index: 0, xcode: invocation)])
         try executor.run(active: (0..<count).map { ConfigJournalAndReportTests.mutant($0) }, reached: Set(0..<count))
         journal.close()
@@ -259,6 +319,23 @@ struct ControlRunTests {
             #expect(executor.results[0]?.attempts == 2)
             #expect(executor.results[0]?.selectedTests == nil)
             #expect(executor.warnings.filter { $0.kind == "unconfirmedKill" }.map(\.key) == [ConfigJournalAndReportTests.mutant(0).key])
+            #expect(executor.results[0]?.detail?.contains("and the run right after the tests had passed without mutants passed") == true)
+
+            // --confirm-kills restore: the texts say that the destination may have been put back instead. (The snapshot
+            // of a simulator that does not exist cannot be put back: the tests are run without mutants as with auto.)
+            let restoring = Project()
+            restoring.recheck = true
+            restoring.suites = project.suites
+            restoring.behaviours = project.behaviours
+            let restore = SimulatorRestore(udid: "xcmutate-tests-no-such-simulator", bundleIdentifier: "dev.example.App",
+                                           directory: directory.appendingPathComponent("snapshot"))
+            let restored = try run(restoring, mutants: 2, restore: restore, in: directory)
+            #expect((0..<2).map { restored.results[$0]?.status } == [.survived, .killed])
+            #expect(restoring.log == project.log)
+            #expect(restored.restoredStates == 0 && restored.restoreFallbacks.values.reduce(0, +) == 1, "\(restored.restoreFallbacks)")
+            let clean = "the tests had passed without mutants or the destination had been put back (--confirm-kills restore)"
+            #expect(restored.results[0]?.detail?.contains("and the run right after \(clean) passed") == true, "\(restored.results[0]?.detail ?? "")")
+            #expect(restored.warnings.first { $0.kind == "unconfirmedKill" }?.message.contains("Run again right after \(clean), it passed.") == true)
 
             // --confirm-kills none: the failure counts as it is
             let plain = Project()
@@ -394,6 +471,260 @@ struct ControlRunTests {
                 #expect(dropped.first?.message.hasPrefix(who) == true, "\(dropped.map(\.message))")
                 #expect(dropped.first?.message.contains("was not used any further: the tests did not pass without mutants in 3 runs in a row") == true)
             }
+        }
+    }
+
+    /// The warning about a given-up destination tells what to check on a simulator only for a simulator.
+    @Test func onlyASimulatorGetsTheChecksForASimulator() throws {
+        for (destination, simulator) in [("platform=macOS", false), ("platform=iOS Simulator,name=Any", true)] {
+            try withTemporaryDirectory { directory in
+                let project = Project()
+                project.controlsStopPassing = true
+                project.suites = [0: "A", 1: "A"]
+                project.behaviours = [0: .fails, 1: .passes]
+                let executor = try run(project, mutants: 2, destination: destination, in: directory)
+                let message = executor.warnings.first { $0.kind == "workerDropped" }?.message ?? ""
+                #expect(message.contains("What to check: whether a system dialog is on the simulator's screen") == simulator, "\(destination): \(message)")
+                #expect(message.contains("What to check: whether the tests pass there when run by hand, and what the logs say") == !simulator, "\(destination): \(message)")
+            }
+        }
+    }
+
+    /// The report counts the mutants that were run against the whole selection, and of those, the ones whose reaching
+    /// suites are all the suites (the others: tests not known).
+    @Test func mutantsRunAgainstTheWholeSelectionAreCountedByReason() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            // Mutant 0: narrowed to A. Mutant 1: reached by both suites. Mutants 2 and 3: no test known to reach them
+            project.suites = [0: "A"]
+            project.everySuite = [1]
+            let executor = try run(project, mutants: 4, in: directory)
+            #expect((0..<4).map { executor.results[$0]?.status } == [.survived, .survived, .survived, .survived])
+            #expect((0..<4).map { executor.results[$0]?.selectedTests } == [["T/A"], nil, nil, nil])
+            #expect(executor.narrowedCount == 1)
+            #expect(executor.unnarrowedCount == 3)
+            #expect(executor.allSuitesCount == 1)
+        }
+    }
+
+    /// After a crash, the tests that were running when the host ended stand with the failed one in choosing what the
+    /// run without mutants before the repeat covers: what the crash left behind may show in them first.
+    @Test func theTestsRunningAtACrashAreRunWithoutMutantsBeforeItIsRepeated() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.suites = [0: "A", 1: "A"]
+            project.behaviours = [0: .fails, 1: .crashesWhileBRuns]
+            let executor = try run(project, mutants: 2, in: directory)
+            #expect((0..<2).map { executor.results[$0]?.status } == [.killed, .crash])
+            // m0 fails; A passes by itself. m1 crashes in A while B/two() runs: before m1 is run again, A and B are
+            // run without mutants
+            #expect(project.log == ["m0", "c:T/A", "m1", "c:T/A+T/B", "m1"])
+        }
+    }
+
+    /// A run in which the switch was not evaluated as active passed: the next mutant needs no run without mutants
+    /// before it. (The first mutant is the canary, which must be activated.)
+    @Test func aRunThatDidNotActivateTheMutantCountsAsPassing() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.suites = [0: "A", 1: "A", 2: "A"]
+            project.behaviours = [1: .notActivated]
+            let executor = try run(project, mutants: 3, in: directory)
+            #expect((0..<3).map { executor.results[$0]?.status } == [.survived, .notActivated, .survived])
+            #expect(project.log == ["m0", "m1", "m2"])
+        }
+    }
+
+    /// After a RunnerError the next mutant's tests are run without mutants whatever --confirm-kills says. When that run
+    /// fails, the mutant of the RunnerError is named as having left state behind only where runs without mutants
+    /// apply: with `--confirm-kills none` the run only checks that the destination works.
+    @Test func aRunWithoutMutantsAfterARunnerErrorWarnsOnlyWhereSuchRunsApply() throws {
+        for confirmation in [KillConfirmation.auto, .none] {
+            try withTemporaryDirectory { directory in
+                let project = Project()
+                project.suites = [0: "A", 1: "A", 2: "A"]
+                project.behaviours = [0: .fails, 1: .runnerErrorThenControlFails]
+                let executor = try run(project, mutants: 3, confirmation: confirmation, in: directory)
+                #expect((0..<3).map { executor.results[$0]?.status } == [.killed, .runnerError, .survived])
+                // m0 fails (with auto, A then passes by itself, so that is known before m2). m1 twice: a RunnerError
+                // is run once more. Before m2, A without mutants fails once, then every test passes
+                let expected = confirmation == .none ? ["m0", "m1", "m1", "c:T/A", "c", "m2"] : ["m0", "c:T/A", "m1", "m1", "c:T/A", "c", "m2"]
+                #expect(project.log == expected, "\(confirmation)")
+                let leaks = executor.warnings.filter { $0.kind == "stateLeak" }
+                #expect(leaks.map(\.key) == (confirmation == .none ? [] : [ConfigJournalAndReportTests.mutant(1).key]), "\(confirmation): \(leaks.map(\.message))")
+            }
+        }
+    }
+
+    /// The suites fail by themselves without mutants, without naming a test, and pass at the next try: a model runner's
+    /// failure is taken as it is, so that is named as state left behind, and the failure before the next mutant goes
+    /// into the same warning.
+    @Test func suitesThatPassByThemselvesAtTheSecondTryNameTheStateLeftBehind() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.controlFailuresNameNoTest = true
+            project.suites = [0: "B", 1: "B"]
+            project.behaviours = [0: .failsAndLeavesStateForB]
+            let executor = try run(project, mutants: 2, in: directory)
+            #expect((0..<2).map { executor.results[$0]?.status } == [.killed, .survived])
+            // m0 fails and leaves the state; B by itself fails on it (which removes it), then passes. m0 once more;
+            // before m1, B fails on the state again, and every test is run without mutants
+            #expect(project.log == ["m0", "c:T/B", "c:T/B", "m0", "c:T/B", "c", "m1"])
+            let leaks = executor.warnings.filter { $0.kind == "stateLeak" }
+            #expect(leaks.count == 1)
+            #expect(leaks.first?.message.contains("the tests failed once without mutants (no result)") == true)
+            #expect(leaks.first?.message.contains("The tests failed once more without mutants after a run of this mutant (no result)") == true,
+                    "\(leaks.map(\.message))")
+        }
+    }
+
+    /// Files that a passing run left in the work copy stay: they are removed after a run without mutants that did not
+    /// pass, and before a RunnerError is run again, not before every run.
+    @Test func filesThatAPassingRunLeftAreNotRemovedBeforeTheNextRun() throws {
+        try withTemporaryDirectory { directory in
+            let copy = directory.appendingPathComponent("copy")
+            try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+            let project = Project()
+            project.leftoversRoot = copy
+            project.suites = [0: "A", 1: "A"]
+            project.behaviours = [0: .passesAndLeavesAFile]
+            let executor = try run(project, mutants: 2, leftovers: WorkCopyLeftovers.snapshot(copy), in: directory)
+            #expect((0..<2).map { executor.results[$0]?.status } == [.survived, .survived])
+            #expect(FileManager.default.fileExists(atPath: copy.appendingPathComponent("m0.out").path))
+        }
+    }
+
+    /// Records the lines of one executor about the work copy's cleanup and about state left behind
+    /// (`Inputs.cleanupProgress`). Its own lock: the executor calls it from any worker, with or without its lock held.
+    final class CleanupRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lines: [String] = []
+        var sink: MutantExecutor.ProgressSink {
+            MutantExecutor.ProgressSink { [self] message in
+                let line = message()
+                lock.withLock { lines.append(line) }
+            }
+        }
+        var messages: [String] { lock.withLock { lines } }
+        /// How many lines start with `prefix`.
+        func count(_ prefix: String) -> Int { messages.filter { $0.hasPrefix(prefix) }.count }
+    }
+
+    /// Mutant 0 fails, leaves state that fails suite B once without mutants and leaves `left` in the work copy;
+    /// mutant 1 passes. The run of mutant 0 is made twice: its first failure is followed by one of B by itself.
+    /// With `passingControlsLeave`, each run without mutants that passes writes that file into the work copy.
+    private func runLeavingState(_ left: (name: String, removable: Bool)?, passingControlsLeave: String? = nil, recorder: CleanupRecorder,
+                                 in directory: URL) throws -> MutantExecutor {
+        let copy = directory.appendingPathComponent("copy")
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+        let project = Project()
+        project.leftoversRoot = copy
+        project.passingControlsLeave = passingControlsLeave
+        project.suites = [0: "B", 1: "B"]
+        project.behaviours = [0: .failsAndLeavesStateForB]
+        if let left { project.leavesInTheWorkCopy = [0: left] }
+        // A directory made read-only must be writable again before the temporary directory can be removed
+        defer { if let left, !left.removable { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: copy.appendingPathComponent(left.name).path) } }
+        var leftovers = WorkCopyLeftovers.snapshot(copy)
+        // A user who is root removes the read-only directory anyway (as in the Linux container of CI): there the
+        // removal of it fails as the permissions make it fail for anyone else
+        if let left, !left.removable, getuid() == 0 {
+            leftovers.remove = { url in
+                if url.lastPathComponent == left.name { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+        let executor = try run(project, mutants: 2, leftovers: leftovers, progress: recorder.sink, in: directory)
+        #expect((0..<2).map { executor.results[$0]?.status } == [.killed, .survived])
+        #expect(project.log == ["m0", "c:T/B", "c:T/B", "m0", "c:T/B", "c", "m1"])
+        return executor
+    }
+
+    static let removedLine = "removed what tests left in the work copy since the baseline: "
+    static let notRemovedLine = "could not remove what tests left in the work copy: "
+    static let stateLine = "state left behind: "
+    static let againLine = "state left behind, again:"
+
+    /// What the tests left in the work copy is removed after each run without mutants that did not pass, and each
+    /// removal is said, with what was removed. The warnings say it too, the second time in the warning of the first.
+    @Test func removedLeftoversAreSaid() throws {
+        try withTemporaryDirectory { directory in
+            let recorder = CleanupRecorder()
+            let executor = try runLeavingState(("m0.out", true), recorder: recorder, in: directory)
+            let lines = recorder.messages
+            #expect(lines.map { $0.prefix(Self.removedLine.count) == Self.removedLine ? "removed" : $0.hasPrefix(Self.againLine) ? "again" : $0.hasPrefix(Self.stateLine) ? "state" : $0 }
+                    == ["removed", "state", "removed", "again"], "\(lines)")
+            #expect(lines.filter { $0.hasPrefix(Self.removedLine) } == [Self.removedLine + "m0.out", Self.removedLine + "m0.out"])
+            #expect(lines.first { $0.hasPrefix(Self.stateLine) }?.contains("were removed before the next run: m0.out.") == true)
+            #expect(lines.first { $0.hasPrefix(Self.againLine) }?.contains("Removed before the next run: m0.out.") == true)
+            // The lines say what the warning says
+            let leak = executor.warnings.filter { $0.kind == "stateLeak" }
+            #expect(leak.count == 1)
+            #expect(leak.first.map { $0.message.hasPrefix(String(lines[1].dropFirst(Self.stateLine.count))) && $0.message.hasSuffix(String(lines[3].dropFirst(Self.againLine.count))) } == true)
+            #expect(recorder.count(Self.notRemovedLine) == 0)
+        }
+    }
+
+    /// What cannot be removed is said too, with its path, and the warning says that it is still there and why.
+    @Test func leftoversThatCannotBeRemovedAreSaid() throws {
+        try withTemporaryDirectory { directory in
+            let recorder = CleanupRecorder()
+            let executor = try runLeavingState(("m0.d", false), recorder: recorder, in: directory)
+            #expect(recorder.messages.filter { $0.hasPrefix(Self.notRemovedLine) } == [Self.notRemovedLine + "m0.d", Self.notRemovedLine + "m0.d"],
+                    "\(recorder.messages)")
+            #expect(recorder.count(Self.removedLine) == 0)
+            #expect(recorder.count(Self.stateLine) == 1 && recorder.count(Self.againLine) == 1)
+            let message = executor.warnings.first { $0.kind == "stateLeak" }?.message ?? ""
+            #expect(message.contains("Files that appeared in the work copy since the baseline could not be removed: m0.d."), "\(message)")
+            #expect(!message.contains("after the last removal"), "\(message)")
+        }
+    }
+
+    /// A file that a run without mutants wrote after the removal (the run that passed): the warning says that it
+    /// appeared after the last removal, not that it could not be removed.
+    @Test func whatAppearedAfterTheRemovalIsNotSaidToBeUnremovable() throws {
+        try withTemporaryDirectory { directory in
+            let recorder = CleanupRecorder()
+            let executor = try runLeavingState(nil, passingControlsLeave: "cache.db", recorder: recorder, in: directory)
+            let message = executor.warnings.first { $0.kind == "stateLeak" }?.message ?? ""
+            #expect(message.contains("Files appeared in the work copy after the last removal and are there: cache.db."), "\(message)")
+            #expect(!message.contains("could not be removed"), "\(message)")
+            #expect(recorder.count(Self.notRemovedLine) == 0, "\(recorder.messages)")
+        }
+    }
+
+    /// Nothing in the work copy: no line about a removal, and the warnings name no file.
+    @Test func noLineWhenNothingIsLeftInTheWorkCopy() throws {
+        try withTemporaryDirectory { directory in
+            let recorder = CleanupRecorder()
+            let executor = try runLeavingState(nil, recorder: recorder, in: directory)
+            #expect(recorder.count(Self.removedLine) == 0 && recorder.count(Self.notRemovedLine) == 0, "\(recorder.messages)")
+            #expect(recorder.count(Self.stateLine) == 1 && recorder.count(Self.againLine) == 1)
+            #expect(!recorder.messages.contains { $0.contains("work copy since the baseline") })
+            #expect(executor.warnings.filter { $0.kind == "stateLeak" }.count == 1)
+        }
+    }
+
+    /// Two executors that run at the same time each get only their own lines: what each removed or could not remove.
+    @Test func executorsRunningAtTheSameTimeGetTheirOwnLines() throws {
+        let cases: [(name: String, removable: Bool)] = [("first.out", true), ("second.d", false)]
+        let recorders = cases.map { _ in CleanupRecorder() }
+        // What went wrong on either thread, as lines of a recorder (which has a lock)
+        let failures = CleanupRecorder()
+        DispatchQueue.concurrentPerform(iterations: cases.count) { index in
+            do {
+                try withTemporaryDirectory { directory in _ = try runLeavingState(cases[index], recorder: recorders[index], in: directory) }
+            } catch {
+                failures.sink.emit { "\(error)" }
+            }
+        }
+        #expect(failures.messages.isEmpty)
+        #expect(recorders[0].messages.filter { $0.hasPrefix(Self.removedLine) } == [Self.removedLine + "first.out", Self.removedLine + "first.out"])
+        #expect(recorders[1].messages.filter { $0.hasPrefix(Self.notRemovedLine) } == [Self.notRemovedLine + "second.d", Self.notRemovedLine + "second.d"])
+        for (index, recorder) in recorders.enumerated() {
+            #expect(recorder.messages.count == 4, "\(recorder.messages)")
+            #expect(recorder.count(Self.stateLine) == 1 && recorder.count(Self.againLine) == 1)
+            #expect(!recorder.messages.contains { $0.contains(cases[1 - index].name) }, "\(recorder.messages)")
         }
     }
 

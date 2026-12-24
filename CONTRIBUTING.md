@@ -58,7 +58,7 @@ swift test
 
 Three kinds of tests deserve a note:
 
-- `ExecutionOracleTests` compile and run small programs with `xcrun swiftc`. For each mutant they check that switching it on gives the same output as rewriting the source naively for that one mutant, and that with all mutants off the output equals the original's. Add a case here when you change how switches are embedded or nested.
+- `ExecutionOracleTests` compile and run small programs with `xcrun swiftc`. For each mutant they check that switching it on gives the same output as rewriting the source naively for that one mutant, and that with all mutants off the output equals the original's. Add a case here when you change how switches are embedded or nested. The rewritten programs are compiled and run up to four at a time, one fewer than the processors; `XCMUTATE_TEST_ORACLE_COMPILES=1 swift test --filter ExecutionOracleTests` runs them one after the other, for comparison.
 - `FixtureExpectationTests` generate mutants for the fixture's sources and compare them with `Fixtures/SampleApp/expected.json` (which mutants exist, which candidates are ignored and why). They do not run the fixture's tests.
 - Verdict rules are tested as tables against the pure function `Judgement.classify`.
 
@@ -224,9 +224,47 @@ The run is titled "Checks of <ref>: <checks>". Others dispatch `checks.yml` too,
 name a commit as the ref and take the run with that title and an id above the last run before the dispatch, as
 [the change-to-main skill](.claude/skills/change-to-main/SKILL.md) does.
 
+`scripts/checks-for-change.py --json` prints the same selection as data: all five groups (`ci`, `run`, `merge`,
+`release`, `manual`), each check with its command and reasons, and the notes. `--names` prints only the group `run`,
+so a caller that needs the regressions reads `merge` from `--json`.
+
+`scripts/verify-pr.py <number> --head <SHA> --plan` puts the selection for a pull request next to the evidence for
+its head: the required checks, `swift test` on macOS (the job `unit-tests`, or a run on a Mac given with `--local`),
+each check to run, the regressions, and the checks that need a person. Each item is passed, pending, missing, stale
+(evidence for another commit), not-run (no runner took the job), cancelled, failed, blocked or manual, with the next
+command for what is not passed. It only reads GitHub (no comment, no workflow, no merge) and prints Markdown to paste
+into the pull request, or JSON with `--json`. When the head is not `--head`, it shows no status. Run it from a
+checkout of `origin/main`: the rules are those of the `checks-for-change.py` next to it, and a plan made with that
+script, `changed-gates.py` or `verify-pr.py` different from the base branch's (or with the base branch's tip not fetched) is never
+complete. A plan is not a pass: `scripts/merge-when-ready.py` still makes
+the merge.
+
 The job summary has a line of result for each check, which a pull request can quote; logs and reports are kept as an artifact for 14 days. All checks run in one job, which stops after 350 minutes; the plan job prints the minutes of each job and warns above 300, and only then is it worth dispatching again with `-f jobs=auto` (or `2` or `3`): macOS jobs of an account run at most five at a time, shared with every pull request. With `auto`, the plan job estimates the longest job of the plans with 1, 2 and 3 jobs from the usual minutes of the checks, and takes the fewest jobs whose longest one is within 15 minutes of the shortest plan whose jobs all fit in 300 minutes (the other 50 of a job's 350 are left for the checkout, the build and the simulator). It prints those estimates and the reason before a Mac is asked for, and warns when even three jobs cannot fit, for example because one check alone is estimated above 300 minutes. The 15 minutes trade a shorter run for one more runner, which other pull requests wait for and which itself often waits longer than that. `scripts/run-checks.py --plan auto <names>` shows the same plan without dispatching; `--minutes <check>=<N>` replaces a check's estimate there.
 
 On a Mac that several people or agents share, take a slot before a long check, in the same shell that runs it: `scripts/heavy-slot.py acquire "<who and what>" && { scripts/run-checks.py <names>; r=$?; scripts/heavy-slot.py release; (exit $r); }` (the last part keeps the checks' exit status). `acquire` waits until one of the slots (`XCMUTATE_HEAVY_SLOTS`, default 4) is free and the load average is at most `XCMUTATE_HEAVY_MAX_LOAD` (default 60). A slot belongs to the shell that took it and is free again when that shell ends, also without `release`; `scripts/heavy-slot.py status` shows who holds what.
+
+A long job that is not the check of a pull request, such as one part of a self-mutation run that is split by file,
+takes its slot with `--class background`. Background owners hold at most all slots but `XCMUTATE_HEAVY_RESERVE`
+(default 1, at least one slot for them), so that a pull request that arrives while they run takes the last slot instead
+of waiting for one of them to end; no owner is interrupted. Each part takes its own slot in its own shell:
+
+```bash
+part=1   # 2, 3, ...: the files of each part as in docs/development/releasing.md
+scripts/heavy-slot.py acquire --class background "self-mutation part $part" && {
+  SELF_MUTATION_OUT=.build/self-mutation-$part scripts/self-mutation.sh --since <tag> <files of the part>; r=$?
+  scripts/heavy-slot.py release; (exit $r); }
+```
+
+`XCMUTATE_HEAVY_RESERVE=0` in the environment of the background parts turns the reservation off, for example when
+the parts of a release must end first and no pull request is waiting, or when the replay below shows that the slot
+kept free costs the background jobs more than pull requests gain. The script appends each request, wait, acquisition
+and release to a local log (`XCMUTATE_HEAVY_LOG`, default `/tmp/xcmutate-heavy.lock.log`; the labels and PIDs are in
+it). `scripts/heavy-slot.py summary` prints from it, per class, how long requests waited for a slot and how long slots
+were held, without labels, paths or PIDs, so that the output can be quoted in an issue. `scripts/heavy-slot-replay.py`
+replays the same arrivals with the reservation and without it and compares the waits of pull requests, when the
+background jobs end and the slot-minutes left idle while a job waited: from a file of arrivals
+(`scripts/fixtures/heavy-slot/release-pilot.txt` is an example), from the log (`--from-log`), simulated or, with
+`--live`, with the real script and sleeps in a temporary directory.
 
 | Change | Run |
 |--------|-----|
@@ -285,6 +323,30 @@ with `--logs`, the commit that its jobs checked out and the duration of each che
 details. `--record` keeps what it read in a file and `--replay` makes the report from that file again;
 `scripts/fixtures/ci-timing` has the cases that `CITimingTests` checks, among them the release dry run and the checks
 before the tag of 0.22.0.
+
+Every pull request also builds the Linux release archives (the jobs `linux-archive (swift 6.3)` and
+`linux-archive (swift 6.4)`). `scripts/archive-skip-replay.py` measures which pull requests a rule could exempt from
+them, without changing any job: for each run of `ci.yml` on the pull request (also on a commit that a rebase replaced)
+it reads the diff from the merge base to the commit that CI ran on (a rename counts as both of its paths), decides
+under two proposed rules, and reports the runner time of the
+archive jobs that would have been left out (execution only, no queue time), the failed archive jobs among them, and
+the time until the required jobs ended. A path that the rule does not name, a packaging input (`Sources/`,
+`Package.swift`, `Package.resolved`, `action/`, the workflows that build the archive, ...), the policy's own files,
+and a diff that cannot be read always need the archives; the script's description lists the rules and the reasons.
+
+```bash
+scripts/archive-skip-replay.py --merged 20                          # the 20 pull requests merged last
+scripts/archive-skip-replay.py --pr <number> --json replay.json     # some pull requests; JSON as well
+scripts/archive-skip-replay.py --base origin/main --head HEAD        # one local diff, no GitHub
+```
+
+`ArchiveSkipReplayTests` replays a recording of 20 pull requests (`scripts/fixtures/archive-skip`) and checks
+renames, a changed lockfile and a missing merge base in a repository that it makes.
+
+The jobs of `ci.yml` that run the unit tests (`unit-tests` and `linux`) end with a table of the slowest suites and the
+time of the whole run in their summary, from `scripts/slow-suites.py`; the same works on a local log
+(`swift test 2>&1 | tee test.log; scripts/slow-suites.py test.log`). The table is for reading: no time limit fails a
+job. Suites run side by side, so their times overlap.
 
 ## Conventions
 
