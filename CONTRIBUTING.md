@@ -177,6 +177,7 @@ scripts/verify-action.sh         # 2 to 5 minutes; macOS only: the steps of the 
 scripts/verify-action-compare.sh # 4 to 8 minutes; macOS only: the action's test-only-pull-requests: compare
 scripts/verify-action-gate.py    # seconds: the decisions of the action's fail-on-lost (swift test runs it)
 scripts/verify-retry-unresolved.sh # 2 to 4 minutes; macOS only: run --retry-unresolved after a change of tests only
+scripts/verify-action-scope.py   # seconds, after swift build: the files of the action's test-only-impact-map (verify-action-compare.sh runs it)
 scripts/make-release.sh          # about 10 minutes: builds the universal archive and checks it; uploads nothing
 ```
 
@@ -262,7 +263,7 @@ prints has the audit of the description too.
 
 The job summary has a line of result for each check, which a pull request can quote; logs and reports are kept as an artifact for 14 days. All checks run in one job, which stops after 350 minutes; the plan job prints the minutes of each job and warns above 300, and only then is it worth dispatching again with `-f jobs=auto` (or `2` or `3`): macOS jobs of an account run at most five at a time, shared with every pull request. With `auto`, the plan job estimates the longest job of the plans with 1, 2 and 3 jobs from the usual minutes of the checks, and takes the fewest jobs whose longest one is within 15 minutes of the shortest plan whose jobs all fit in 300 minutes (the other 50 of a job's 350 are left for the checkout, the build and the simulator). It prints those estimates and the reason before a Mac is asked for, and warns when even three jobs cannot fit, for example because one check alone is estimated above 300 minutes. The 15 minutes trade a shorter run for one more runner, which other pull requests wait for and which itself often waits longer than that. `scripts/run-checks.py --plan auto <names>` shows the same plan without dispatching; `--minutes <check>=<N>` replaces a check's estimate there.
 
-On a Mac that several people or agents share, take a slot before a long check, in the same shell that runs it: `scripts/heavy-slot.py acquire "<who and what>" && { scripts/run-checks.py <names>; r=$?; scripts/heavy-slot.py release; (exit $r); }` (the last part keeps the checks' exit status). `acquire` waits until one of the slots (`XCMUTATE_HEAVY_SLOTS`, default 4) is free and the load average is at most `XCMUTATE_HEAVY_MAX_LOAD` (default 60). A slot belongs to the shell that took it and is free again when that shell ends, also without `release`; `scripts/heavy-slot.py status` shows who holds what.
+On a Mac that several people or agents share, take a slot before a long check, in the same shell that runs it: `scripts/heavy-slot.py acquire "<who and what>" && { scripts/run-checks.py <names>; r=$?; scripts/heavy-slot.py release; (exit $r); }` (the last part keeps the checks' exit status). `acquire` waits until one of the slots (`XCMUTATE_HEAVY_SLOTS`, default 4) is free and the load average is at most `XCMUTATE_HEAVY_MAX_LOAD` (default 60). Callers that wait are served in the order they asked, so a check that looks for a free slot less often is not passed by later ones. A slot belongs to the shell that took it and is free again when that shell ends, also without `release`; `scripts/heavy-slot.py status` shows who holds what and who waits, with how long.
 
 A long job that is not the check of a pull request, such as one part of a self-mutation run that is split by file,
 takes its slot with `--class background`. Background owners hold at most all slots but `XCMUTATE_HEAVY_RESERVE`
@@ -286,6 +287,17 @@ replays the same arrivals with the reservation and without it and compares the w
 background jobs end and the slot-minutes left idle while a job waited: from a file of arrivals
 (`scripts/fixtures/heavy-slot/release-pilot.txt` is an example), from the log (`--from-log`), simulated or, with
 `--live`, with the real script and sleeps in a temporary directory.
+
+`scripts/self-mutation-queue.py` runs a self-mutation selection split into n parts by the tool's `--shard k/n` on
+those background slots: `run <dir> --parts n -- <arguments of self-mutation.sh>` records the split (the number of
+parts, the arguments, HEAD and one build of the tool) and starts workers, each of which takes a slot, claims the next
+part that is not done, runs it in `<dir>/part-k` and releases the slot, until no part is left. A part that was cut
+short is continued there with `--resume`; `run <dir>` continues a split, `work <dir>` adds a worker when more slots
+become free, and the number of parts never changes. `merge <dir>` refuses until every part is done, merges the
+reports with `xcmutate merge` (which refuses a missing or repeated shard) and judges the merged result as the check
+judges a run. `scripts/self-mutation-split-replay.py` replays a selection (the reports of earlier runs, or a made-up
+one with slow outliers) split into 3, 4, 6, 12 and 24 parts on the slots and compares the wall time, the machine time
+and the slot-minutes left idle at the end. Both scripts describe the details.
 
 | Change | Run |
 |--------|-----|
@@ -431,7 +443,13 @@ commands for an agent.
    changed, apply step 5 to it (a later push that changes what decides a verdict needs a new run; a clean rebase or a
    change that does not affect verdicts does not), and start it again with the new head. Started right after the
    push, it first waits up to two minutes while GitHub still reports the head from before the push (an ancestor of
-   `--head`, or any commit while the branch on GitHub already points at `--head`, as after a force-push).
+   `--head`, or any commit while the branch on GitHub already points at `--head`, as after a force-push). A job
+   that is not required and was cancelled before it started in a workflow run started by hand (a run of the
+   regressions on GitHub that waited for a macOS runner) does not stop it; one cancelled after it started, such as at
+   its `timeout-minutes`, does. Each such job is listed in a comment on the pull request just before the merge. When such a run (started by hand) failed for a check that passed in another way on the
+   same commit (all the regressions run locally, quoted on the pull request), name that check with
+   `--ignore-check <name>@<job id>`, which covers that job only (not a new attempt or another dispatch): the script says so in its log and in a comment on the pull request just before the merge. A
+   required check cannot be named.
 
 A release is a tag on `main`. It runs `unit-tests`, the regressions and the checks that take hours on its commit
 before the tag ([docs/development/releasing.md](docs/development/releasing.md)).

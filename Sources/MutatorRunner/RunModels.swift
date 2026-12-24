@@ -99,6 +99,11 @@ public struct MutantResult: Codable, Sendable {
     /// it is not known (a statement, an expression with calls or other effects, a value that cannot be compared exactly, or
     /// `--no-record-infection`).
     public var infection: Infection?
+    /// Survived and `infected` only: a test while which the mutated value was seen to differ from the original one,
+    /// in the run that compared them (at most one; with `--select-tests reach` and xcodebuild). Absent when the trace of
+    /// that run does not show it for certain (`InfectionWitness`). The test ran the mutated code with an input that
+    /// changes the value; it is a place to look for the missing assertion, not proof that a result it checks changed.
+    public var infectedBy: [String]?
 
     public enum Infection: String, Codable, Sendable {
         case infected
@@ -554,6 +559,10 @@ public struct RunReport: Codable, Sendable {
     public var testSelection: TestSelection?
     /// Among the accepted mutants, those that are now detected and those that no longer exist.
     public var acceptance: Acceptance?
+    /// The settings that decide which mutants exist (`GeneratorOptions.settingsDescription`): operators, arid calls,
+    /// excluded declarations and switches per expression, from the command line and the config file together, and the
+    /// platform of the destination.
+    public var generator: [String]? = nil
 
     public struct TestSelection: Codable, Sendable {
         /// `auto` (searched for the tests corresponding to the changed files) / `reach` (ran, for each mutant, only the suites of the
