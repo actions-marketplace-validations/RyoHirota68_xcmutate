@@ -17,10 +17,24 @@ during a long check does not replace it. Checks that need a simulator share one:
 that scripts/temp-simulator.sh lends from its pool of booted simulators when the pool is on (`temp-simulator.sh pool
 start`) and returns at the end, or else creates and deletes at the end. Each check writes its output to
 .build/checks/<check>.log; reports of the fixture, the units and Muter go to .build/checks/reports, where
-compare-reports finds the pairs of one process per mutant and --shared-process.
+compare-reports finds the pairs of one process per mutant and --shared-process. Each result is also appended to
+.build/checks/results.jsonl, with the commit, whether the tree had uncommitted changes, the base and the toolchain, for
+scripts/release-readiness.py --local.
 
 At the end it prints a table: the check, passed or FAILED, the minutes, and the check's last line of result. On GitHub
 each row also goes to the job summary as soon as its check ends. Exits 1 if a check failed. A check that fails does not stop the ones after it.
+
+Each result is also written, as soon as its check ends, to .build/checks/results.json (--results names another file),
+in the shape that `scripts/verify-pr.py --local` reads:
+    {"results": [{"check": "fixture", "commit": "<full SHA>", "result": "passed", "line": "<its result line>",
+                  "clean": true, "minutes": 21}]}
+`commit` is HEAD when the checks started; `clean` is false when the checkout had uncommitted changes or untracked
+files then, or HEAD or a tracked file changed before the check ended: such a result is not evidence for the commit.
+`result` is passed, failed or interrupted. A result replaces the file's earlier one for the same check and commit;
+those for other commits stay, and verify-pr.py counts them as stale.
+
+`regressions` (scripts/verify-regressions.sh, every fixture of Fixtures/Regression) can be given too, for a run on a
+Mac that `scripts/verify-pr.py --run` records; it is not in --list or --plan, as on GitHub regressions.yml runs it.
 
 This runs long checks on this Mac: run one at a time, and prefer .github/workflows/checks.yml, which runs the same on
 a GitHub runner.
@@ -40,6 +54,8 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(REPO, ".build", "checks")
 REPORTS = os.path.join(OUT, "reports")
+# One line of JSON per check that ended, kept across invocations (scripts/release-readiness.py --local)
+RELEASE_RESULTS = os.path.join(OUT, "results.jsonl")
 
 
 def fixture(name, *options, env=None):
@@ -77,11 +93,17 @@ CHECKS = {
     "time-limit": (dict(command=["scripts/verify-time-limit.sh"]), 15),
     "impact": (dict(command=["scripts/verify-impact.sh"]), 10),
     "test-scope": (dict(command=["scripts/verify-test-scope.sh"]), 5),
+    "retry-unresolved": (dict(command=["scripts/verify-retry-unresolved.sh"]), 5),
     "init": (dict(command=["scripts/verify-init.sh"]), 10),
     "init-fixture": (dict(command=None, simulator=True, xcodegen=True), 20),
     "action": (dict(command=["scripts/verify-action.sh"]), 10),
     "release": (dict(command=["scripts/make-release.sh"]), 15),
 }
+# Checks it runs on a Mac only, for scripts/verify-pr.py --run: not for checks.yml (regressions.yml runs them there)
+MAC_ONLY = {
+    "regressions": dict(command=["scripts/verify-regressions.sh"]),
+}
+RESULTS = os.path.join(OUT, "results.json")
 
 # self-mutation mutates what changed since --base. When that makes no mutant (no Swift file of Sources/ changed, or
 # only lines without mutants: a change of the script itself, a version bump), it runs on this file instead, so that the
@@ -145,11 +167,41 @@ def git_head():
     return subprocess.run(["git", "-C", REPO, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
 
-def judge_self_mutation(out=None):
+def worktree_clean(untracked=True):
+    """Whether the checkout has no uncommitted change (and, with `untracked`, no untracked file that is not ignored);
+    False when git cannot tell."""
+    done = subprocess.run(["git", "-C", REPO, "status", "--porcelain",
+                           "--untracked-files=" + ("normal" if untracked else "no")],
+                          capture_output=True, text=True)
+    return done.returncode == 0 and not done.stdout.strip()
+
+
+def record_result(path, entry):
+    """Writes `entry` into the results file at `path` (verify-pr.py --local reads it), replacing an earlier entry for
+    the same check and commit. A file that cannot be read as such is replaced: it holds no result of this run."""
+    data = read_json(path) or {}
+    kept = [e for e in data.get("results") or [] if isinstance(e, dict)
+            and (e.get("check"), e.get("commit")) != (entry["check"], entry["commit"])]
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    temporary = f"{path}.{os.getpid()}.new"
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump({"results": kept + [entry]}, f, indent=1)
+        f.write("\n")
+    os.replace(temporary, path)
+
+
+def fallback_note(base):
+    """The note of the check's run on SELF_MUTATION_FALLBACK (its selection.json records it)."""
+    return (f"self-mutation: no mutant in what changed since {base}; ran on {SELF_MUTATION_FALLBACK} instead, which"
+            " only shows that the tool runs on its source")
+
+
+def judge_self_mutation(out=None, head=None):
     """(status, result line) of the self-mutation run whose reports and selection.json are in `out`. It passes only
-    for a whole run of the recorded selection at HEAD that ended with exit 0 and, unless the record has a note (the run
-    on SELF_MUTATION_FALLBACK), without a Survived. A run cut short (interrupted, a time limit, mutants not run) is
-    not a finished check, whatever its exit code: the line says how far it got and how to continue it."""
+    for a whole run of the recorded selection at HEAD (or at `head`, the commit that scripts/release-readiness.py
+    judges it for) that ended with exit 0 and, unless the record has a note (the run on SELF_MUTATION_FALLBACK),
+    without a Survived. A run cut short (interrupted, a time limit, mutants not run) is not a finished check, whatever
+    its exit code: the line says how far it got and how to continue it."""
     out = out or SELF_MUTATION_OUT
     where = os.path.relpath(out, REPO) if out.startswith(REPO + os.sep) else out
     record = read_json(os.path.join(out, "selection.json"))
@@ -164,7 +216,7 @@ def judge_self_mutation(out=None):
     if report is None:
         # A failed build or baseline leaves no report: the log's last line says why
         return 1, f"{prefix}: no report at {where}/report.json{ended}"
-    head = git_head()
+    head = head or git_head()
     if record.get("head") != head:
         return 1, (f"{prefix}: the recorded run was made at {str(record.get('head'))[:12]}, not at HEAD"
                    f" {head[:12]}; run it again")
@@ -231,37 +283,47 @@ def keep_self_mutation_reports():
             shutil.copy2(path, target)
 
 
+# The judged line of a self-mutation that run_self_mutation refused before anything ran (empty: the log's line is shown)
+REFUSED = ""
+
+
 def run_self_mutation(base, env, log, resume=False):
     """(status, result line or None). Fails without running when the base cannot be read, or contains HEAD while
     Sources/ has no uncommitted change (a run on main without the previous release's tag as base would mutate nothing
     of the release). With `resume`, continues the run that selection.json records instead (self-mutation.sh --resume)."""
     def refuse(message):
+        """Nothing ran: the judged line is REFUSED (the log has the message), and results.jsonl records nothing."""
         with open(log, "w") as f:
             f.write(message + "\n")
-        return 1, message
+        return 1, REFUSED
 
     report_path = os.path.join(SELF_MUTATION_OUT, "report.json")
+    selection_path = os.path.join(SELF_MUTATION_OUT, "selection.json")
 
-    def stamp():
+    def stamp(path=report_path):
         try:
-            st = os.stat(report_path)
+            st = os.stat(path)
             return st.st_ino, st.st_mtime_ns, st.st_size
         except OSError:
             return None
 
     report_before = None   # the report as it was before the last run of the script
+    selection_before = None   # and selection.json, which self-mutation.sh writes once it starts or continues a run
 
     def run(command, run_env):
-        nonlocal report_before
+        nonlocal report_before, selection_before
         report_before = stamp()
+        selection_before = stamp(selection_path)
         return run_logged("self-mutation", command, run_env, log, True)
 
     def result(status):
         """The judgement of the reports; a failure of the script itself (a refused --resume) fails it too."""
         if status != 0 and (stamp() is None or stamp() == report_before):
             # The script or the tool stopped before writing a report (a failed build or baseline, the lock of another
-            # run, a refused --resume): the log's last line says why, and the reports left there are not this run's
-            return status, None
+            # run, a refused --resume): the log's last line says why, and the reports left there are not this run's.
+            # When selection.json is unchanged too, self-mutation.sh refused before a run began (the lock, a refused
+            # --resume, usage): nothing ran
+            return status, (REFUSED if stamp(selection_path) == selection_before else None)
         keep_self_mutation_reports()
         judged, line = judge_self_mutation()
         if judged == 0 and status != 0:
@@ -299,8 +361,7 @@ def run_self_mutation(base, env, log, resume=False):
         status = run(["scripts/self-mutation.sh", "--since", base], env)
         if status != 0 or not nothing_to_mutate():
             return result(status)
-    note = (f"self-mutation: no mutant in what changed since {base}; ran on {SELF_MUTATION_FALLBACK} instead, which"
-            " only shows that the tool runs on its source")
+    note = fallback_note(base)
     first = log + ".since"
     os.replace(log, first)
     status = run(["scripts/self-mutation.sh", SELF_MUTATION_FALLBACK], {**env, "SELF_MUTATION_NOTE": note})
@@ -627,6 +688,66 @@ echo "init on the fixture app: passed"
     return run_logged("init-fixture", ["/bin/bash", "-c", script], env, log)
 
 
+def first_line(command):
+    """The first line of a command's output, or None when it cannot run."""
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = result.stdout.strip().splitlines() if result.returncode == 0 else []
+    return lines[0].strip() if lines else None
+
+
+def run_record(base, names, resume=False):
+    """What every line of RELEASE_RESULTS records about this invocation: the commit, whether the tree had changes that
+    are not committed, the base of self-mutation and the toolchain (scripts/release-readiness.py reads them). A run
+    continued with --resume compares with the base it was started with (its record's checkBase)."""
+    recorded = (read_json(os.path.join(SELF_MUTATION_OUT, "selection.json")) or {}).get("checkBase") if resume else None
+    given = recorded or base or ("origin/main" if "self-mutation" in names else None)
+    base_commit = None
+    if given:
+        found = subprocess.run(["git", "-C", REPO, "rev-parse", "--verify", "--quiet", f"{given}^{{commit}}"],
+                               capture_output=True, text=True)
+        base_commit = found.stdout.strip() or None
+    head, dirty = tree_state()
+    return {"head": head, "dirty": dirty, "base": given,
+            "baseCommit": base_commit, "checks": names,
+            "toolchain": {"xcode": first_line(["xcodebuild", "-version"]), "swift": first_line(["swift", "--version"])},
+            "githubRun": os.environ.get("GITHUB_RUN_ID") or None}
+
+
+def tree_state(untracked=True):
+    """(HEAD, whether the tree has changes that are not committed). With `untracked`, every untracked file that git
+    does not ignore counts as well, as for results.json: the tool's copy of the checkout and XcodeGen take them in.
+    Without it only tracked files count, for the readings around each check: the checks themselves may leave files
+    that git does not ignore."""
+    return git_head(), not worktree_clean(untracked)
+
+
+def write_record(record, name, status, start, minutes, line, before, interrupted=False):
+    """Appends the result of one check to RELEASE_RESULTS, one JSON object per line. A check stopped by Ctrl-C is
+    recorded as interrupted, not as failed or passed. The tree is read when the invocation began (the tool was built
+    then), when the check began (`before`) and now: when HEAD moved or the tree had changes at any of them, the line
+    says dirty."""
+    when = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+    after = tree_state(untracked=False)
+    heads = {record["head"], before[0], after[0]}
+    entry = {"check": name, "result": "interrupted" if interrupted else "passed" if status == 0 else "failed",
+             "exit": status, "line": line, "minutes": round(minutes), "started": when(start),
+             "ended": when(time.time()), **record,
+             "dirty": record["dirty"] or before[1] or after[1] or len(heads) > 1}
+    if name == "self-mutation":
+        # A run continued with --resume may have begun with another tool or on another tree: its record says so
+        selection = read_json(os.path.join(SELF_MUTATION_OUT, "selection.json")) or {}
+        commit = (self_mutation_report() or {}).get("commit")
+        commit = commit if isinstance(commit, dict) else {}
+        entry["builtFromHead"] = selection.get("builtFromHead") is True
+        entry["dirty"] = entry["dirty"] or bool(commit.get("dirty") or commit.get("configChanged"))
+    os.makedirs(OUT, exist_ok=True)
+    with open(RELEASE_RESULTS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--udid")
@@ -640,6 +761,8 @@ def main():
     parser.add_argument("--plan", metavar="JOBS", help="a number of jobs, or auto")
     parser.add_argument("--minutes", action="append", default=[], metavar="CHECK=N",
                         help="the estimate of a check for --plan, in minutes")
+    parser.add_argument("--results", default=RESULTS, metavar="FILE",
+                        help="where to write the results for verify-pr.py --local (default .build/checks/results.json)")
     parser.add_argument("checks", nargs="*")
     args = parser.parse_intermixed_args()
     if args.list:
@@ -652,14 +775,20 @@ def main():
     names = []
     for word in args.checks:
         names += word.replace(",", " ").split()
-    unknown = [n for n in names if n not in CHECKS]
+    unknown = [n for n in names if n not in CHECKS and n not in MAC_ONLY]
     if unknown:
-        print(f"run-checks: unknown check(s): {' '.join(unknown)}; known: {' '.join(CHECKS)}", file=sys.stderr)
+        print(f"run-checks: unknown check(s): {' '.join(unknown)}; known: {' '.join(CHECKS)} {' '.join(MAC_ONLY)}",
+              file=sys.stderr)
         return 64
     if not names:
         print("run-checks: no checks given", file=sys.stderr)
         return 64
-    names = [n for n in CHECKS if n in names]   # the order of CHECKS: the pairs before compare-reports
+    mac_only = [n for n in names if n in MAC_ONLY]
+    if mac_only and (args.plan is not None or os.environ.get("GITHUB_ACTIONS") == "true"):
+        print(f"run-checks: {' '.join(mac_only)} run on a Mac only (on GitHub, with its own workflow)", file=sys.stderr)
+        return 64
+    # The order of CHECKS (the pairs before compare-reports), then the regressions
+    names = [n for n in list(CHECKS) + list(MAC_ONLY) if n in names]
     minutes = {}
     for item in args.minutes:
         name, _, value = item.partition("=")
@@ -689,11 +818,19 @@ def main():
             elif os.path.exists(old):
                 os.remove(old)
     os.makedirs(REPORTS, exist_ok=True)
+    # The commit the results are for, and whether the checkout is that commit alone
+    commit = git_head()
+    clean_at_start = bool(commit) and worktree_clean()
+    if not clean_at_start:
+        print("run-checks: the checkout has uncommitted changes or untracked files: its results are recorded as not"
+              f" those of {commit[:12] or 'a commit'} (clean: false)", file=sys.stderr, flush=True)
     env = dict(os.environ)
     if "self-mutation" in names and self_mutation_in_use():
         print(f"run-checks: another self-mutation run uses {SELF_MUTATION_OUT}; wait for it to end or stop it",
               file=sys.stderr)
         return 1
+    # Read before the build: the tool is built from the tree as it is now (results.jsonl records it)
+    record = run_record(args.base, names, args.resume)
     print("run-checks: building the tool", flush=True)
     subprocess.run(["swift", "build", "--product", "xcmutate"], cwd=REPO, check=True, stdout=subprocess.DEVNULL)
     binary = os.path.join(OUT, "xcmutate")
@@ -701,14 +838,18 @@ def main():
     shutil.copy2(os.path.join(REPO, ".build", "debug", "xcmutate"), binary + ".new")
     os.replace(binary + ".new", binary)
     env["XCMUTATE_BIN"] = binary
-    if any(CHECKS[n][0].get("xcodegen") for n in names):
+    if not record["dirty"]:
+        # The commit the tool was built from, for self-mutation's record (builtFromHead)
+        env["SELF_MUTATION_BUILT_FROM"] = record["head"]
+    spec_of = lambda name: CHECKS[name][0] if name in CHECKS else MAC_ONLY[name]
+    if any(spec_of(n).get("xcodegen") for n in names):
         env["XCODEGEN"] = env.get("XCODEGEN") or shutil.which("xcodegen") or "/opt/homebrew/bin/xcodegen"
         if not os.path.exists(env["XCODEGEN"]):
             print("run-checks: these checks need XcodeGen (set XCODEGEN to its path)", file=sys.stderr)
             return 1
 
     udid, created = args.udid, False
-    if any(CHECKS[n][0].get("simulator") for n in names) and not udid:
+    if any(spec_of(n).get("simulator") for n in names) and not udid:
         udid = subprocess.run([os.path.join(REPO, "scripts", "temp-simulator.sh"), "get", "--label", "checks",
                                "--pid", str(os.getpid())], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
         created = True
@@ -730,10 +871,11 @@ def main():
     stopped = False   # Ctrl-C (or a CI job's SIGINT) during self-mutation: its row is written, then the rest stops
     try:
         for name in names:
-            spec = CHECKS[name][0]
+            spec = spec_of(name)
             log = os.path.join(OUT, f"{name}.log")
             print(f"run-checks: {name} (log: {os.path.relpath(log, REPO)})", flush=True)
             start = time.time()
+            before = tree_state(untracked=False)
             if name == "compare-reports":
                 status = compare_reports(log, ran)
             elif name == "init-fixture":
@@ -756,6 +898,17 @@ def main():
                 line = judged or line
             ran.add(name)
             results.append((name, status, minutes, line))
+            if not (name == "self-mutation" and judged is REFUSED):
+                # A self-mutation refused before it ran has no result for the release record; a failed build or
+                # baseline has
+                write_record(record, name, status, start, minutes, line, before, interrupted=stopped)
+            # In results.json a refusal is a failure: it replaces an earlier result for the commit, which may have
+            # been made with another base (results.json does not record the base)
+            # Tracked files only at the end: the checks themselves may leave files that git does not ignore
+            clean = clean_at_start and git_head() == commit and worktree_clean(untracked=False)
+            result = "interrupted" if stopped else "passed" if status == 0 else "failed"
+            record_result(args.results, {"check": name, "commit": commit, "result": result, "line": line,
+                                         "clean": clean, "minutes": round(minutes)})
             if summary:
                 with open(summary, "a") as f:
                     f.write(row(name, status, minutes, line) + "\n")

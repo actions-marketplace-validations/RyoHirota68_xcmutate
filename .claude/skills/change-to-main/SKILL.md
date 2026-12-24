@@ -133,8 +133,10 @@ again); look at `gh run list --workflow regressions.yml`. The job `regressions` 
 request. When no macOS runner is free, run them on the Mac instead, on the same commit, and quote the last line:
 
 ```bash
-scripts/heavy-slot.py acquire "<branch> regressions" && { scripts/verify-regressions.sh; r=$?; scripts/heavy-slot.py release; (exit $r); }
+scripts/heavy-slot.py acquire "<branch> regressions" && { scripts/verify-regressions.sh --first "$(scripts/checks-for-change.py --regression-first)"; r=$?; scripts/heavy-slot.py release; (exit $r); }
 ```
+
+`--first` only puts the fixtures that the change most likely breaks first; every fixture still runs.
 
 When they are run again is in [CONTRIBUTING.md](../../../CONTRIBUTING.md#from-a-branch-to-main) (step 5).
 
@@ -143,8 +145,11 @@ When they are run again is in [CONTRIBUTING.md](../../../CONTRIBUTING.md#from-a-
 ```bash
 git fetch -q && git rebase origin/main          # if main moved since the push: run swift test again, then
 git push --force-with-lease                     # (step 5 says when the regressions run again)
-# read-only, what evidence is still missing; from a checkout of origin/main (its rules, not the branch's)
-<checkout of origin/main>/scripts/verify-pr.py <number> --head "$(git rev-parse HEAD)" --plan
+# read-only, what evidence is still missing and which rows of the description lack it; from a checkout of
+# origin/main (its rules, not the branch's)
+<checkout of origin/main>/scripts/verify-pr.py <number> --head "$(git rev-parse HEAD)" --plan --audit-body
+# runs what the plan lists as missing on this Mac, in one heavy slot, in this clean worktree at the head; plans again
+<checkout of origin/main>/scripts/verify-pr.py <number> --head "$(git rev-parse HEAD)" --run --checkout "$PWD"
 scripts/merge-when-ready.py <number> --head "$(git rev-parse HEAD)"    # in the background, after step 5
 ```
 

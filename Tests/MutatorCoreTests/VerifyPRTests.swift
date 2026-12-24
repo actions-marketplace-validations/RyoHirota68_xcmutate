@@ -24,11 +24,18 @@ import Testing
     path = args[-1]
     diff = any(a == "Accept: application/vnd.github.diff" for a in args)
     key = ("diff:" if diff else "") + path
-    if key == "repos/owner/repo/pulls/5" and "heads" in state:    # one head per read, the last one repeated
+    if key == "repos/owner/repo/pulls/5" and ("heads" in state or "bodies" in state or "updates" in state):
+        # One head (description, or fields to update) per read, the last one repeated
         calls = [json.loads(line) for line in open(os.environ["FAKE_GH_LOG"])]
         reads = sum(1 for call in calls if call[-1] == path and "Accept: application/vnd.github+json" in call)
         answer = json.loads(json.dumps(state["responses"][key]))
-        answer["head"]["sha"] = state["heads"][min(reads, len(state["heads"])) - 1]
+        for field, values in (("heads", state.get("heads")), ("bodies", state.get("bodies"))):
+            if values and field == "heads":
+                answer["head"]["sha"] = values[min(reads, len(values)) - 1]
+            elif values:
+                answer["body"] = values[min(reads, len(values)) - 1]
+        if state.get("updates"):
+            answer.update(state["updates"][min(reads, len(state["updates"])) - 1])
         print(json.dumps(answer)); sys.exit(0)
     if key not in state["responses"]:
         print("HTTP 404: Not Found", file=sys.stderr); sys.exit(1)
@@ -61,7 +68,8 @@ import Testing
     /// `sourcesOnly`: only the files of Sources/ of the diff (no change to tests, which can decide whether it passes).
     static func responses(diff: String, checkRuns: [[String: Any]], regressions: [[String: Any]] = [],
                           checks: [[String: Any]] = [], behind: Int = 0, pr: [String: Any] = [:],
-                          extra: [String: Any] = [:], sourcesOnly: Bool = false) throws -> [String: Any] {
+                          extra: [String: Any] = [:], sourcesOnly: Bool = false,
+                          head: String = Self.head) throws -> [String: Any] {
         var diffText = try String(contentsOf: fixtures.appendingPathComponent(diff), encoding: .utf8)
         if sourcesOnly {
             diffText = diffText.components(separatedBy: "diff --git ").filter { $0.hasPrefix("a/Sources/") }
@@ -100,18 +108,23 @@ import Testing
     }
 
     /// Runs the planner against `responses` (and `heads`, one head of the pull request per read), with local results.
-    static func plan(_ responses: [String: Any], heads: [String]? = nil, local: [[String: Any]]? = nil,
+    /// `mode` replaces `--plan` (`--run --checkout <dir>`), `environment` adds to the script's environment.
+    static func plan(_ responses: [String: Any], heads: [String]? = nil, bodies: [String]? = nil,
+                     updates: [[String: Any]]? = nil, local: [[String: Any]]? = nil,
                      json: Bool = true, replay: Bool = false, rules: String? = nil,
-                     options: [String] = []) throws -> Result {
+                     options: [String] = [], head: String = Self.head, mode: [String] = ["--plan"],
+                     environment: [String: String] = [:]) throws -> Result {
         try withTemporaryDirectory { directory in
             let gh = directory.appendingPathComponent("gh")
             try writeExecutable(fakeGH, to: gh)
             var state: [String: Any] = ["repo": "owner/repo", "responses": responses]
             if let heads { state["heads"] = heads }
+            if let bodies { state["bodies"] = bodies }
+            if let updates { state["updates"] = updates }
             let statePath = directory.appendingPathComponent("state.json")
             try JSONSerialization.data(withJSONObject: state).write(to: statePath)
             let log = directory.appendingPathComponent("calls.log")
-            var arguments = [script, "5", "--head", head, "--plan"] + (json ? ["--json"] : []) + options
+            var arguments = [script, "5", "--head", head] + mode + (json ? ["--json"] : []) + options
             arguments += replay ? ["--replay", statePath.path] : ["--repo", "owner/repo"]
             if let local {
                 let file = directory.appendingPathComponent("local.json")
@@ -122,7 +135,7 @@ import Testing
                 "VERIFY_PR_GH": gh.path, "FAKE_GH_STATE": statePath.path, "FAKE_GH_LOG": log.path,
                 // The scripts of the base branch: those of this checkout, unless a test gives others
                 "VERIFY_PR_RULES_DIR": rules ?? repositoryRoot.appendingPathComponent("scripts").path,
-            ]))
+            ].merging(environment) { $1 }))
             let calls = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").compactMap {
                 try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String]
             }

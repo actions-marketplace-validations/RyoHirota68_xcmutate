@@ -58,7 +58,7 @@ swift test
 
 Three kinds of tests deserve a note:
 
-- `ExecutionOracleTests` compile and run small programs with `xcrun swiftc`. For each mutant they check that switching it on gives the same output as rewriting the source naively for that one mutant, and that with all mutants off the output equals the original's. Add a case here when you change how switches are embedded or nested. The rewritten programs are compiled and run up to four at a time, one fewer than the processors; `XCMUTATE_TEST_ORACLE_COMPILES=1 swift test --filter ExecutionOracleTests` runs them one after the other, for comparison.
+- `ExecutionOracleTests` compile and run small programs with `xcrun swiftc`. For each mutant they check that switching it on gives the same output as rewriting the source naively for that one mutant, and that with all mutants off the output equals the original's. Add a case here when you change how switches are embedded or nested. The rewritten programs are compiled and run up to four at a time, one fewer than the processors; `XCMUTATE_TEST_ORACLE_COMPILES=1 swift test --filter ExecutionOracleTests` runs them one after the other, for comparison. `MuterBugShapesTests`, the client test of `InlinableBodiesTests` and the test of the SDKs' locks in `PortableHelperTests` compile their programs the same way and with the same number, through `concurrently` in `Tests/MutatorCoreTests/TestSupport.swift`; the tests of the limits inside a run start their `/bin/sh` processes side by side. None of them keeps a result between tests: in `--shared-process` the same tests run again for each mutant.
 - `FixtureExpectationTests` generate mutants for the fixture's sources and compare them with `Fixtures/SampleApp/expected.json` (which mutants exist, which candidates are ignored and why). They do not run the fixture's tests.
 - Verdict rules are tested as tables against the pure function `Judgement.classify`.
 
@@ -143,12 +143,17 @@ scripts/verify-reuse.sh [<SIMULATOR-UDID>]
 
 On a copy of `Fixtures/LogicKit` (and of `Fixtures/SampleApp` when a simulator is given) it runs four states with and without `--reuse` and compares the verdicts: nothing changed, a test file added, a test file changed, product code changed. It also checks how many results were taken over in each.
 
+`scripts/verify-reuse.sh --two-states` runs instead an experiment ([#303](https://github.com/RyoHirota68/xcmutate/issues/303)): whether a work directory that kept the latest results of two states would help when switching between branches. The tool keeps one store, which a run in another state replaces. `scripts/reuse-two-states.py` emulates the two-entry store outside the tool: before each run it puts the archived store of the same state (tool version, product and support state, options) in the work directory, and the tool decides every mutant as usual. On a copy of `Fixtures/LogicKit`, each step of A, B, back to A and B, a removed killing test, an unreadable archived store, a changed helper, changed options (where the tool itself must refuse a store of the same state made with the earlier options), an unseen state C and an evicted state runs without `--reuse`, with the single store and with the two-entry store; every verdict must equal the one without `--reuse`. The table (`.build/reuse-check/reports/two-states.md`) has the results taken over, the mutants executed, build and mutant time, the lookup and the stored bytes.
+
 ## Regressions found by reviews
 
 ```bash
 scripts/verify-regressions.sh StateLeak  # one fixture, while you work on it; macOS only, no simulator
 scripts/verify-regressions.sh            # all of them: an hour or more on a busy Mac
+scripts/verify-regressions.sh --first "$(scripts/checks-for-change.py --regression-first)"   # all, likely failures first
 ```
+
+`--first` changes only the order: the fixtures that the change most likely breaks run first, then every other fixture, each once with all its modes, and a failure does not stop the run. `scripts/checks-for-change.py` shows that order, with a reason for each fixture, under the regressions it lists; for verdict logic, the fixtures, their expectations and paths of no known area it keeps the default order. The run ends with the time of its first failure and the failures outside the first group, and leaves one line per run in `.build/regression/results.tsv`. [docs/development/regression-order.md](docs/development/regression-order.md) has the areas, how they were measured and what the measurements show. Whether the regressions are needed, and that all of them pass before the merge and the release, do not change.
 
 Runs from two clones or worktrees may go on at the same time. Files that a fixture's tests share between their test processes (a lock, a file left behind on purpose) go to a folder that each run of the script makes for itself and hands to the tests as `TEST_RUNNER_XCMUTATE_REGRESSION_TMPDIR`, so two runs do not meet there. Their work directories and reports are under `.build/regression` of each clone.
 
@@ -169,7 +174,9 @@ It copies the fixture, adds the cases of `Fixtures/GuardCases` (mutants that cra
 ```bash
 scripts/verify-time-limit.sh     # 15 to 20 minutes; macOS only: --time-limit, --resume after it, --max-mutants
 scripts/verify-action.sh         # 2 to 5 minutes; macOS only: the steps of the GitHub Action, outside GitHub
-scripts/verify-action-compare.sh # 2 to 4 minutes; macOS only: the action's test-only-pull-requests: compare
+scripts/verify-action-compare.sh # 4 to 8 minutes; macOS only: the action's test-only-pull-requests: compare
+scripts/verify-action-gate.py    # seconds: the decisions of the action's fail-on-lost (swift test runs it)
+scripts/verify-retry-unresolved.sh # 2 to 4 minutes; macOS only: run --retry-unresolved after a change of tests only
 scripts/make-release.sh          # about 10 minutes: builds the universal archive and checks it; uploads nothing
 ```
 
@@ -213,7 +220,7 @@ It fetches public packages at fixed commits into `.build/campaign` (nothing of t
 
 `scripts/checks-for-change.py` reads what a branch changed since it left `origin/main` and prints the checks of the rows below that apply, with the reason for each: those that CI runs anyway, those to run, those that the release runs, and those that need something outside this repository. It leans towards more checks: a file under `Sources/` is also matched by the words in the code of its changed lines (an option such as `--time-limit` shows up as `timeLimit`; words in `//` comments and in the text of help and progress lines do not count), and a file that only the general row matches is named, because the change may still belong to a narrower row. The long checks (the fixture checks, Muter, the generated programs, the public corpus, self-mutation, the load measurement) take an hour or more on a runner and are listed only for a change that can change a verdict or what a run does: the files of the row "What a run does" and of the narrower rows. Those that take hours and measure the tool as a whole rather than one change (self-mutation, Muter both ways, the fixture with one process per mutant, the generated programs and the public corpus) are listed under their own heading: a pull request does not run them, and the release runs them once on its commit ([below](#before-a-release)). A pull request that changes the script or the fixture of one of them runs that one. A file under `Sources/` whose diff changes only `//` comments and the text of help and progress lines gets neither a long check nor the regressions, which compare reports that hold neither: `swift test` and the short checks of the rows that apply. The text of warnings and errors counts as code, because the tool also searches it, compares it and writes it into reports; so do lines inside a multi-line literal or with a raw or regex literal, and every change of the files that write code into the project or the test host. The script's description has the details. A unit test (`ChecksForChangeTests`) fails when the script and this table disagree, so a change to the table needs the same change in the script.
 
-`scripts/run-checks.py <names>` runs checks by those names, one after another, with one build of the tool and one simulator (`scripts/temp-simulator.sh`: borrowed from the pool when it is on, else its own), and ends with a table of results. The workflow `.github/workflows/checks.yml` runs the same on a GitHub-hosted macOS runner, by hand, for a branch or commit that contains the script:
+`scripts/run-checks.py <names>` runs checks by those names, one after another, with one build of the tool and one simulator (`scripts/temp-simulator.sh`: borrowed from the pool when it is on, else its own), and ends with a table of results. It also writes each result, with the commit it was run on and whether the checkout had uncommitted changes, to `.build/checks/results.json`, which `scripts/verify-pr.py --local` reads; a later push makes such a result stale. For a release it also appends a fuller record of each result (the base of self-mutation, the toolchain, whether the tool was built from the commit) to `.build/checks/results.jsonl`, which `scripts/release-readiness.py --local` reads. `scripts/run-checks.py regressions` runs `scripts/verify-regressions.sh` the same way, on a Mac only. The workflow `.github/workflows/checks.yml` runs the same on a GitHub-hosted macOS runner, by hand, for a branch or commit that contains the script:
 
 ```bash
 names="$(scripts/checks-for-change.py --names)"    # empty: nothing to run, do not dispatch
@@ -237,7 +244,21 @@ into the pull request, or JSON with `--json`. When the head is not `--head`, it 
 checkout of `origin/main`: the rules are those of the `checks-for-change.py` next to it, and a plan made with that
 script, `changed-gates.py` or `verify-pr.py` different from the base branch's (or with the base branch's tip not fetched) is never
 complete. A plan is not a pass: `scripts/merge-when-ready.py` still makes
-the merge.
+the merge. With `--audit-body` it also compares the ticked rows of the description's "How it was checked" with that
+evidence and lists placeholders, results of another commit, failed or still running checks and claims that all checks
+passed ([docs/development/pr-description-audit.md](docs/development/pr-description-audit.md)); correct those rows before
+asking for a review. The audit is advisory and changes nothing in the plan.
+
+`scripts/verify-pr.py <number> --head <SHA> --run --checkout <dir>` runs what that plan lists as missing, stale or
+not-run among the checks to run, and the regressions when they are missing or not-run, on this Mac: in `<dir>`, a
+checkout of `<SHA>` with no uncommitted change and no untracked file, with its `scripts/run-checks.py`, one check after
+another in one slot of `scripts/heavy-slot.py` that it takes before them and releases after them. Then it prints the plan
+again with their results (from `<dir>/.build/checks/results.json`), and exits 3 when one of them failed. It leaves
+failed and cancelled items (a passed run on the same commit would hide them), stale regressions (step 5 of
+[From a branch to `main`](#from-a-branch-to-main) says when a rebase needs them again) and items that need a person,
+so a plan with any of those stays incomplete. It refuses a pull request from a fork, whose code would run with the
+Mac's permissions, and a blocked one; it never starts a workflow, comments or merges. With `--audit-body`, the plan it
+prints has the audit of the description too.
 
 The job summary has a line of result for each check, which a pull request can quote; logs and reports are kept as an artifact for 14 days. All checks run in one job, which stops after 350 minutes; the plan job prints the minutes of each job and warns above 300, and only then is it worth dispatching again with `-f jobs=auto` (or `2` or `3`): macOS jobs of an account run at most five at a time, shared with every pull request. With `auto`, the plan job estimates the longest job of the plans with 1, 2 and 3 jobs from the usual minutes of the checks, and takes the fewest jobs whose longest one is within 15 minutes of the shortest plan whose jobs all fit in 300 minutes (the other 50 of a job's 350 are left for the checkout, the build and the simulator). It prints those estimates and the reason before a Mac is asked for, and warns when even three jobs cannot fit, for example because one check alone is estimated above 300 minutes. The 15 minutes trade a shorter run for one more runner, which other pull requests wait for and which itself often waits longer than that. `scripts/run-checks.py --plan auto <names>` shows the same plan without dispatching; `--minutes <check>=<N>` replaces a check's estimate there.
 
@@ -284,10 +305,11 @@ background jobs end and the slot-minutes left idle while a job waited: from a fi
 | Interrupting, `--time-limit`, `--resume`, `--max-mutants` | `scripts/verify-time-limit.sh` |
 | `--select-tests impact`, `--write-impact-map` | `scripts/verify-impact.sh` |
 | `test-scope`, `compare` | `scripts/verify-test-scope.sh` |
+| `--retry-unresolved` | `scripts/verify-retry-unresolved.sh` |
 | `init`, run options in the config file | `scripts/verify-init.sh`, and `init` on the fixture app with a simulator of your own |
 | `--confirm-kills restore` | The full fixture check with `--confirm-kills restore` on a simulator of your own |
 | `examples/ci.sh`, `examples/ci-services/` | `scripts/verify-ci-services.sh <SIMULATOR-UDID> <checkout of xcmutate-action-test>`; say in the pull request that the examples were not run on the services |
-| `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`, and for `action/run.sh` and `action/compare-tests.py` also `scripts/verify-action-compare.sh` (CI runs it as well); say in the pull request that the change was not run on GitHub, or where it was |
+| `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`, and for `action/run.sh`, `action/compare-tests.py`, `action/comparison-gate.sh`, `action/result.sh` and `action/comment.sh` also `scripts/verify-action-compare.sh` (CI runs it as well); say in the pull request that the change was not run on GitHub, or where it was |
 | `scripts/make-release.sh`, `scripts/publish-release.py`, `packaging/`, `.github/workflows/release.yml`, `Package.swift` | `scripts/make-release.sh`, and `scripts/verify-publish-release.py` (CI runs it as well) |
 | `Fixtures/SampleApp` | `swift test` and the full fixture check |
 
@@ -347,6 +369,12 @@ The jobs of `ci.yml` that run the unit tests (`unit-tests` and `linux`) end with
 time of the whole run in their summary, from `scripts/slow-suites.py`; the same works on a local log
 (`swift test 2>&1 | tee test.log; scripts/slow-suites.py test.log`). The table is for reading: no time limit fails a
 job. Suites run side by side, so their times overlap.
+
+Before a tag, `scripts/release-readiness.py --base v<previous version> --candidate <full SHA>` reports, read-only like
+`scripts/ci-timing.py`, which checks of [releasing.md](docs/development/releasing.md#steps) have complete evidence on that commit
+and what is missing ([releasing.md](docs/development/releasing.md#starting-the-long-checks-early-a-manual-pilot));
+`scripts/fixtures/release-readiness` has the cases that `ReleaseReadinessTests` checks and the answers recorded for
+0.22.0.
 
 ## Conventions
 

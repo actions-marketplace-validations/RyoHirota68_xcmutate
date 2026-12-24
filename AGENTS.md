@@ -93,9 +93,10 @@ Often used, with their times on an idle Mac (a loaded one takes several times lo
 ```bash
 scripts/verify-regressions.sh <fixture>       # one fixture of Fixtures/Regression
 scripts/verify-action.sh                      # 2 to 5 minutes, macOS: the GitHub Action's steps outside GitHub
-scripts/verify-action-compare.sh              # 2 to 4 minutes, macOS: the action's test-only-pull-requests: compare
+scripts/verify-action-compare.sh              # 4 to 8 minutes, macOS: the action's test-only-pull-requests: compare
 scripts/verify-init.sh                        # about 4 minutes: xcmutate init
 scripts/verify-test-scope.sh                  # about 4 minutes
+scripts/verify-retry-unresolved.sh            # 2 to 4 minutes: run --retry-unresolved
 scripts/verify-time-limit.sh                  # 15 to 20 minutes
 scripts/verify-fixture.sh <UDID> --select-tests reach --shared-process   # about 10 minutes (15 to 16 on a GitHub runner); Fixtures/SampleApp, every expectation
 scripts/make-release.sh                       # builds and checks the universal archive; uploads nothing
@@ -122,7 +123,8 @@ Several agents or people often work on this repository on one Mac at the same ti
   `scripts/checks-for-change.py` lists `regressions`, they must have passed before it is started
   ([CONTRIBUTING.md](CONTRIBUTING.md#from-a-branch-to-main), steps 5 and 6). `scripts/verify-pr.py <number> --head
   <SHA> --plan`, run from a checkout of `origin/main`, lists before that the checks the change needs and the evidence
-  still missing for that commit; it only reads.
+  still missing for that commit; it only reads. With `--run --checkout <clean worktree at SHA>` instead of `--plan`,
+  it runs the missing ones there in one slot and plans again; it never merges.
 - Stop only processes that you started (by their task or process id, or filtered by your worktree's path), never all
   processes of a script's name: other work runs the same scripts.
 
@@ -150,4 +152,5 @@ Three targets (`Package.swift`); dependencies: swift-syntax, swift-argument-pars
 
 For users: `README.md` / `README.ja.md` and `docs/` (`usage`, `configuration`, `reports`, `ci`, `speed`,
 `how-it-works`, `verification`, `limitations`, `agent-guide`, `agent-integration`, `comparison`). For maintainers:
-[docs/development/releasing.md](docs/development/releasing.md).
+[docs/development/releasing.md](docs/development/releasing.md) and
+[docs/development/regression-order.md](docs/development/regression-order.md).
