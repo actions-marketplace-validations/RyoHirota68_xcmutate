@@ -30,6 +30,11 @@ Work only there. Do not switch branches in the clone that other work uses.
 - After changing `docs/agent-guide.md` or `.claude/skills/mutation-test-loop/SKILL.md`, run
   `scripts/generate-agent-guide.py`.
 - Commit with your own name and address, in English, imperative mood. Do not push yet.
+- On a Mac, once the commit is the one you will push (after the rebase of step 4), record the full unit tests for it
+  in a heavy slot:
+  `scripts/heavy-slot.py acquire "<branch> swift-test" && { scripts/run-checks.py swift-test; r=$?; scripts/heavy-slot.py release; (exit $r); }`.
+  `scripts/verify-pr.py` counts the result for that head when the macOS job `unit-tests` gets no runner; another
+  commit (a rebase, an amend) makes it stale.
 
 ## 3. Choose and run the checks
 
@@ -125,8 +130,12 @@ gh workflow run regressions.yml --ref <branch> && for _ in $(seq 60); do
         -q "[.[] | select(.headSha == \"$sha\" and .databaseId > $last)][0].databaseId // empty")"
   [ -n "$id" ] && break; sleep 5
 done
-[ -n "$id" ] && gh run watch "$id" --exit-status  # in the background; about 15 minutes when runners are free
+[ -n "$id" ] && gh run watch "$id" --exit-status  # in the background; about 50 minutes with the default two batches when runners are free
 ```
+
+Instead of `gh run watch`, `scripts/watch-regressions.py "$id" --head "$sha" --retry-unassigned` (from a clone of
+`main`, in the background) waits for the run and, when its only problem is a macOS job that got no runner, runs the
+failed jobs again (at most twice); it exits 0 when the run passed and 1, with the job's link, for anything else.
 
 No id after five minutes: the dispatch failed or ran another commit (the branch was not pushed, or was pushed
 again); look at `gh run list --workflow regressions.yml`. The job `regressions` must pass; link the run in the pull
@@ -148,7 +157,8 @@ git push --force-with-lease                     # (step 5 says when the regressi
 # read-only, what evidence is still missing and which rows of the description lack it; from a checkout of
 # origin/main (its rules, not the branch's)
 <checkout of origin/main>/scripts/verify-pr.py <number> --head "$(git rev-parse HEAD)" --plan --audit-body
-# runs what the plan lists as missing on this Mac, in one heavy slot, in this clean worktree at the head; plans again
+# runs what the plan lists as missing on this Mac, in one heavy slot, in this clean worktree at the head (swift-test
+# too, when unit-tests gave no evidence for the head); plans again and prints the verification line to paste
 <checkout of origin/main>/scripts/verify-pr.py <number> --head "$(git rev-parse HEAD)" --run --checkout "$PWD"
 scripts/merge-when-ready.py <number> --head "$(git rev-parse HEAD)"    # in the background, after step 5
 ```

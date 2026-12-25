@@ -14,18 +14,31 @@ minutes.
 Before it creates the release, the job `attest` attests the build provenance of the four archives with
 `actions/attest` (signed by the run, bound to each file's digest, naming the tag as the source ref) and checks each
 with `gh attestation verify`, as a user would ([install.md](../install.md#where-an-archive-was-built)). It is the only
-job that can sign; the job `build` that runs the unit tests and builds the archives cannot. It also checks that a
+job that can sign; the jobs that run the unit tests and build the archives cannot. It also checks that a
 changed archive is refused. A release must therefore run on its tag: a run started by hand is started on the tag
 (`gh workflow run release.yml --ref v<version>`), and a run on another ref stops. Every job checks out the commit
 that the provenance names, and a release is built on GitHub-hosted runners only: the input `runner` and `CI_RUNNER`
 can name a self-hosted runner for a dry run. A dry run attests its own files too,
 to check the job; they name a branch, and the job checks that they do not pass as the files of the release.
 
-Before that, the job `linux-archive` builds one Linux archive per toolchain with `scripts/make-linux-release.sh`, in
-the `swift:6.3` and in the `swift:6.4` container. Each installs its archive with the action's install step (which
+Before that, three build jobs start together on the commit of the run. The job `build`, on macOS, checks the tag and
+the runner as above, runs the unit tests, and builds and checks the universal archive and the formula with
+`scripts/make-release.sh`. The job `linux-archive` builds one Linux archive per toolchain with
+`scripts/make-linux-release.sh`, in the `swift:6.3` and in the `swift:6.4` container. Each installs its archive with the action's install step (which
 must choose the archive of its toolchain and key its cache by the toolchain) and runs the action's run step with it on the package Shop of
 [example 8](../examples.md) (a checkout pinned by commit): Killed 1 and Survived 1, or the release is not published.
-`ci.yml` runs the same jobs on every pull request, without uploading anything. The script runs only on Linux x86_64.
+`ci.yml` runs the same Linux jobs on every pull request, without uploading anything. The script runs only on Linux
+x86_64. A failed Linux job does not stop the macOS one, which then runs to its end for nothing.
+
+When all three have passed, the job `assemble` (`scripts/assemble-release.py`, with permission only to read) gathers
+their artifacts and checks them before anything is signed: each artifact must hold exactly its files (the macOS
+archive, its `.sha256` file and the formula; the archives for 6.3 with and without the toolchain in their names; the
+archive for 6.4; each with its `.sha256` file), with no file missing, none extra and none in two artifacts. Every
+`.sha256` file must name its archive and match it, every archive must read to the end as a gzip tar and hold
+`xcmutate`, `LICENSE` and `THIRD_PARTY_NOTICES.md` in its own directory, the archive without a toolchain must hold
+the same executable as the one for 6.3, and `xcmutate.rb` must be what `scripts/make-formula.sh` writes for the
+macOS archive. Anything else stops the run before `attest`. `scripts/verify-assemble-release.py` runs the script on
+missing, extra, conflicting and damaged files (CI runs it on every pull request).
 
 The job `publish` (`scripts/publish-release.py`) uploads the nine files to a draft release of the tag and publishes
 the draft only when it holds exactly those files, each with the digest of the file that the run built, and when the
@@ -75,8 +88,10 @@ calls.
    request; merge it when CI has passed. The checks that take hours come in the next step, on the merged commit.
 3. **The regressions and the checks that take hours.** On the merged `main`, before the tag:
    `gh workflow run regressions.yml --ref main`
-   (`scripts/verify-regressions.sh` for each fixture on GitHub's runners; they are not part of CI). Its job
-   `regressions` must pass. Note the commit it checked (`gh run view <id> --json headSha`): the tag goes on that
+   (`scripts/verify-regressions.sh` for each fixture on GitHub's runners, in batches; they are not part of CI). Its job
+   `regressions` must pass. When a macOS job of the run got no runner, `scripts/watch-regressions.py <run id> --head <candidate SHA>
+   --retry-unassigned`, from a clone of `main`, runs its failed jobs again, and stops at anything else or when `main`
+   moved ([CONTRIBUTING.md](../../CONTRIBUTING.md#time-on-githubs-runners)). Note the commit it checked (`gh run view <id> --json headSha`): the tag goes on that
    commit. If it fails, stop the release and find the pull request that broke it: the run's log names the fixture,
    the runs linked from the pull requests merged since the last release say which passed alone, and a run on a
    branch at an older commit of `main` narrows it down. Merge the fix into `main` (its entry goes straight into the
@@ -115,8 +130,11 @@ calls.
    ([CONTRIBUTING.md](../../CONTRIBUTING.md#what-to-run-for-which-change) has the command). Instead of a split by
    file, `scripts/self-mutation-queue.py run <dir> --parts <n> -- --since v<previous version>` splits the mutants
    into n shards that workers take as background slots become free, and `scripts/self-mutation-queue.py merge <dir>`
-   judges the merged result; [#305](https://github.com/RyoHirota68/xcmutate/issues/305) has the measurements, and
-   `scripts/release-readiness.py` does not count a merged result yet. If one fails, stop the release: the check's
+   judges the merged result; [#305](https://github.com/RyoHirota68/xcmutate/issues/305) has the measurements.
+   `scripts/release-readiness.py --self-mutation-dir <dir>/merged` validates a merged result with the manifest that
+   `merge` writes and fails one with a Survived, but does not count a passing one until a merged run of a release
+   diff has agreed with a whole run (`scripts/self-mutation-evidence.py compare`,
+   [#362](https://github.com/RyoHirota68/xcmutate/issues/362)): run the release's self-mutation as one run. If one fails, stop the release: the check's
    log and the reports in the run's artifact say what differed, and `git log --oneline v<previous version>..<the
    commit>` lists the pull requests to look among (those that changed the files the check is about first). Merge the
    fix and run this step again, with the regressions.

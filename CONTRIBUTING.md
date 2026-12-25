@@ -157,7 +157,7 @@ scripts/verify-regressions.sh --first "$(scripts/checks-for-change.py --regressi
 
 Runs from two clones or worktrees may go on at the same time. Files that a fixture's tests share between their test processes (a lock, a file left behind on purpose) go to a folder that each run of the script makes for itself and hands to the tests as `TEST_RUNNER_XCMUTATE_REGRESSION_TMPDIR`, so two runs do not meet there. Their work directories and reports are under `.build/regression` of each clone.
 
-The workflow `.github/workflows/regressions.yml` runs them all on GitHub's macOS runners, started by hand: `gh workflow run regressions.yml --ref <branch>`. The tool is built once, then one job per directory of `Fixtures/Regression` runs it, and the job `regressions` passes only when all of them passed. It does not run for pull requests or pushes and is not a required check, because macOS runners are scarce. When it runs is in [From a branch to `main`](#from-a-branch-to-main) (step 5) and [docs/development/releasing.md](docs/development/releasing.md). For a pull request from a fork, a maintainer fetches its head (`git fetch origin pull/<number>/head`, then `sha="$(git rev-parse FETCH_HEAD)"`), reads exactly that commit's change (`git diff origin/main..."$sha"`: the run executes it with this repository's permissions), pushes that commit to a branch of this repository (`git push origin "$sha":refs/heads/regressions/pr-<number>`), runs `gh workflow run regressions.yml --ref regressions/pr-<number>`, and deletes the branch afterwards. Never when the change touches `.github/`: the run would use its version of the workflow. A new fixture gets its job by itself; its runs go into `scripts/verify-regressions.sh`, which fails for a fixture that has none.
+The workflow `.github/workflows/regressions.yml` runs them all on GitHub's macOS runners, started by hand: `gh workflow run regressions.yml --ref <branch>`. The tool is built once, then the fixtures run one after another in batches, by default two, each on one runner: `scripts/regression-batches.py` spreads the directories of `Fixtures/Regression` over them by each fixture's measured minutes, longest first, and the job `plan` prints the batches. A batch runs all its fixtures also after one failed. The job `regressions` passes only when every fixture passed exactly once; a fixture without a result (its batch was cancelled or timed out) fails it. The input `batches` (1 to 14) uses more runners, and `fixture` runs one fixture alone, to look into it: its batch's job says whether the fixture passed, and the job `regressions` is skipped, since such a run is not the check of all fixtures (`scripts/verify-pr.py` and `scripts/release-readiness.py` do not count it). The workflow does not run for pull requests or pushes and is not a required check, because macOS runners are scarce. When it runs is in [From a branch to `main`](#from-a-branch-to-main) (step 5) and [docs/development/releasing.md](docs/development/releasing.md). For a pull request from a fork, a maintainer fetches its head (`git fetch origin pull/<number>/head`, then `sha="$(git rev-parse FETCH_HEAD)"`), reads exactly that commit's change (`git diff origin/main..."$sha"`: the run executes it with this repository's permissions), pushes that commit to a branch of this repository (`git push origin "$sha":refs/heads/regressions/pr-<number>`), runs `gh workflow run regressions.yml --ref regressions/pr-<number>`, and deletes the branch afterwards. Never when the change touches `.github/` or `scripts/regression-batches.py`: the run would use its version of the workflow, or of the script that decides the job `regressions`. A new fixture gets a place in a batch by itself, with a fallback of minutes until its measured minutes go into `MINUTES` of `scripts/regression-batches.py` ([docs/development/regression-batches.md](docs/development/regression-batches.md) says how they are measured from recent runs with `scripts/regression-minutes.py` and when new ones are adopted); its runs go into `scripts/verify-regressions.sh`, which fails for a fixture that has none.
 
 `Fixtures/Regression` holds small Swift packages that reproduce wrong results found by reviews and adversarial tests of the tool ([docs/verification.md](docs/verification.md#reproductions-of-the-wrong-results-that-were-found)): a file that one mutant's run leaves behind (`StateLeak`), a singleton that a mutant no longer empties and workers that collide on one Mac (`SharedState`), code that was dropped from the run or stopped it (`Shapes`), a mutant that only a test of another suite detects (`StateAcrossSuites`), and a suite that passes only after another suite has run (`DependentSuites`). Each has an `expected.json`; the script runs them with one process per mutant, with `--shared-process` and with `--workers`, and compares. `--confirm-kills none` shows the wrong results again.
 
@@ -221,7 +221,7 @@ It fetches public packages at fixed commits into `.build/campaign` (nothing of t
 
 `scripts/checks-for-change.py` reads what a branch changed since it left `origin/main` and prints the checks of the rows below that apply, with the reason for each: those that CI runs anyway, those to run, those that the release runs, and those that need something outside this repository. It leans towards more checks: a file under `Sources/` is also matched by the words in the code of its changed lines (an option such as `--time-limit` shows up as `timeLimit`; words in `//` comments and in the text of help and progress lines do not count), and a file that only the general row matches is named, because the change may still belong to a narrower row. The long checks (the fixture checks, Muter, the generated programs, the public corpus, self-mutation, the load measurement) take an hour or more on a runner and are listed only for a change that can change a verdict or what a run does: the files of the row "What a run does" and of the narrower rows. Those that take hours and measure the tool as a whole rather than one change (self-mutation, Muter both ways, the fixture with one process per mutant, the generated programs and the public corpus) are listed under their own heading: a pull request does not run them, and the release runs them once on its commit ([below](#before-a-release)). A pull request that changes the script or the fixture of one of them runs that one. A file under `Sources/` whose diff changes only `//` comments and the text of help and progress lines gets neither a long check nor the regressions, which compare reports that hold neither: `swift test` and the short checks of the rows that apply. The text of warnings and errors counts as code, because the tool also searches it, compares it and writes it into reports; so do lines inside a multi-line literal or with a raw or regex literal, and every change of the files that write code into the project or the test host. The script's description has the details. A unit test (`ChecksForChangeTests`) fails when the script and this table disagree, so a change to the table needs the same change in the script.
 
-`scripts/run-checks.py <names>` runs checks by those names, one after another, with one build of the tool and one simulator (`scripts/temp-simulator.sh`: borrowed from the pool when it is on, else its own), and ends with a table of results. It also writes each result, with the commit it was run on and whether the checkout had uncommitted changes, to `.build/checks/results.json`, which `scripts/verify-pr.py --local` reads; a later push makes such a result stale. For a release it also appends a fuller record of each result (the base of self-mutation, the toolchain, whether the tool was built from the commit) to `.build/checks/results.jsonl`, which `scripts/release-readiness.py --local` reads. `scripts/run-checks.py regressions` runs `scripts/verify-regressions.sh` the same way, on a Mac only. The workflow `.github/workflows/checks.yml` runs the same on a GitHub-hosted macOS runner, by hand, for a branch or commit that contains the script:
+`scripts/run-checks.py <names>` runs checks by those names, one after another, with one build of the tool and one simulator (`scripts/temp-simulator.sh`: borrowed from the pool when it is on, else its own), and ends with a table of results. It also writes each result, with the commit it was run on and whether the checkout had uncommitted changes, to `.build/checks/results.json`, which `scripts/verify-pr.py --local` reads; a later push makes such a result stale. For a release it also appends a fuller record of each result (the base of self-mutation, the toolchain, whether the tool was built from the commit) to `.build/checks/results.jsonl`, which `scripts/release-readiness.py --local` reads. `scripts/run-checks.py regressions` runs `scripts/verify-regressions.sh` the same way, on a Mac only. `scripts/run-checks.py swift-test`, also on a Mac only, runs `swift build` and then `swift test` with every unit test, without building the tool first, and records the result in `.build/checks/results.json` with the number of tests (not in `results.jsonl`: the release runs `unit-tests` on GitHub). That result stands for the macOS job `unit-tests` of that commit when no hosted runner ran it. The workflow `.github/workflows/checks.yml` runs the same on a GitHub-hosted macOS runner, by hand, for a branch or commit that contains the script:
 
 ```bash
 names="$(scripts/checks-for-change.py --names)"    # empty: nothing to run, do not dispatch
@@ -257,9 +257,17 @@ another in one slot of `scripts/heavy-slot.py` that it takes before them and rel
 again with their results (from `<dir>/.build/checks/results.json`), and exits 3 when one of them failed. It leaves
 failed and cancelled items (a passed run on the same commit would hide them), stale regressions (step 5 of
 [From a branch to `main`](#from-a-branch-to-main) says when a rebase needs them again) and items that need a person,
-so a plan with any of those stays incomplete. It refuses a pull request from a fork, whose code would run with the
-Mac's permissions, and a blocked one; it never starts a workflow, comments or merges. With `--audit-body`, the plan it
-prints has the audit of the description too.
+so a plan with any of those stays incomplete. Of CI's jobs it fills in only `unit-tests`: on a Mac, when the item
+"swift test on macOS" is missing, stale or not-run (no runner took the job), it runs `swift-test` in the same slot; a
+valid result of the head made before the push counts, and nothing runs. A `unit-tests` that is pending, failed or was
+cancelled after it started stays as it is, whatever a local run says. After the wait for the slot it reads the head
+of the pull request and the checkout again, and runs nothing when either changed. It refuses a pull request from a
+fork, whose code would run with the Mac's permissions, and a blocked one; it never starts a workflow, comments or
+merges. With `--audit-body`, the plan it prints has the audit of the description too.
+
+Both `--plan` and `--run` print a verification line for `swift test` on macOS: the full SHA, the local result (passed
+or failed on a local Mac, with the number of tests) and the conclusion of `unit-tests` on GitHub, apart (`macosUnitTests`
+in the JSON). Paste it into the description; neither command edits the pull request.
 
 The job summary has a line of result for each check, which a pull request can quote; logs and reports are kept as an artifact for 14 days. All checks run in one job, which stops after 350 minutes; the plan job prints the minutes of each job and warns above 300, and only then is it worth dispatching again with `-f jobs=auto` (or `2` or `3`): macOS jobs of an account run at most five at a time, shared with every pull request. With `auto`, the plan job estimates the longest job of the plans with 1, 2 and 3 jobs from the usual minutes of the checks, and takes the fewest jobs whose longest one is within 15 minutes of the shortest plan whose jobs all fit in 300 minutes (the other 50 of a job's 350 are left for the checkout, the build and the simulator). It prints those estimates and the reason before a Mac is asked for, and warns when even three jobs cannot fit, for example because one check alone is estimated above 300 minutes. The 15 minutes trade a shorter run for one more runner, which other pull requests wait for and which itself often waits longer than that. `scripts/run-checks.py --plan auto <names>` shows the same plan without dispatching; `--minutes <check>=<N>` replaces a check's estimate there.
 
@@ -295,7 +303,12 @@ part that is not done, runs it in `<dir>/part-k` and releases the slot, until no
 short is continued there with `--resume`; `run <dir>` continues a split, `work <dir>` adds a worker when more slots
 become free, and the number of parts never changes. `merge <dir>` refuses until every part is done, merges the
 reports with `xcmutate merge` (which refuses a missing or repeated shard) and judges the merged result as the check
-judges a run. `scripts/self-mutation-split-replay.py` replays a selection (the reports of earlier runs, or a made-up
+judges a run; it also writes `merged/manifest.json`, which binds the plan, each part's `selection.json` and
+`report.json` and the merged files by their SHA-256. `scripts/self-mutation-evidence.py validate <dir>/merged` checks a
+merged result against that manifest without running anything (every part once, unchanged since the merge, whole, and
+together the merged report), and `scripts/self-mutation-evidence.py compare <whole run> <dir>/merged` compares two
+results of one selection key by key and refuses results of different commits or selections.
+`scripts/self-mutation-split-replay.py` replays a selection (the reports of earlier runs, or a made-up
 one with slow outliers) split into 3, 4, 6, 12 and 24 parts on the slots and compares the wall time, the machine time
 and the slot-minutes left idle at the end. Both scripts describe the details.
 
@@ -322,7 +335,7 @@ and the slot-minutes left idle at the end. Both scripts describe the details.
 | `--confirm-kills restore` | The full fixture check with `--confirm-kills restore` on a simulator of your own |
 | `examples/ci.sh`, `examples/ci-services/` | `scripts/verify-ci-services.sh <SIMULATOR-UDID> <checkout of xcmutate-action-test>`; say in the pull request that the examples were not run on the services |
 | `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`, and for `action/run.sh`, `action/compare-tests.py`, `action/comparison-gate.sh`, `action/result.sh` and `action/comment.sh` also `scripts/verify-action-compare.sh` (CI runs it as well); say in the pull request that the change was not run on GitHub, or where it was |
-| `scripts/make-release.sh`, `scripts/publish-release.py`, `packaging/`, `.github/workflows/release.yml`, `Package.swift` | `scripts/make-release.sh`, and `scripts/verify-publish-release.py` (CI runs it as well) |
+| `scripts/make-release.sh`, `scripts/publish-release.py`, `scripts/assemble-release.py`, `packaging/`, `.github/workflows/release.yml`, `Package.swift` | `scripts/make-release.sh`, `scripts/verify-publish-release.py` and `scripts/verify-assemble-release.py` (CI runs these two as well) |
 | `Fixtures/SampleApp` | `swift test` and the full fixture check |
 
 The long checks do not run in CI ([docs/ci.md](docs/ci.md) explains why), so the pull request states which ones were run and their result lines.
@@ -358,6 +371,35 @@ details. `--record` keeps what it read in a file and `--replay` makes the report
 `scripts/fixtures/ci-timing` has the cases that `CITimingTests` checks, among them the release dry run and the checks
 before the tag of 0.22.0.
 
+A run of `regressions.yml` (all fixtures, started by hand) whose `build` or batch job got no runner fails, and
+`gh run rerun <id> --failed` runs the missing jobs again. `scripts/watch-regressions.py` decides when that is all that
+went wrong, and with `--retry-unassigned` does it without waiting for someone to look. Run it from a clone of `main`
+with your own `gh` login, for the run and the full SHA it must check (the pushed head of a pull request, or the release
+candidate on `main`):
+
+```bash
+scripts/watch-regressions.py <run id> --head <SHA>                     # waits for the attempt to end, shows the decision
+scripts/watch-regressions.py <run id> --head <SHA> --retry-unassigned  # in the background: runs the missing jobs again
+scripts/watch-regressions.py <run id> --head <SHA> --attempt 1         # the decision on a past attempt
+```
+
+It retries only when every job that did not pass is explained by a missing runner: `build` or a batch completed with
+neither a runner nor a step and GitHub's annotation "The job was not acquired by Runner", the batches skipped after
+such a build, and the job `regressions`, whose log must show "no result" only for the fixtures of those jobs. A build
+or test failure, a timeout, a cancellation, missing annotations or logs, a refused input, a run of one fixture, an
+expired artifact that the jobs run again would need, or a branch that moved stops it with the link of the job to look
+at, and so does a branch that changes `regressions.yml` or `scripts/regression-batches.py` (its run decided the job
+`regressions` with its own version, which `scripts/verify-pr.py` does not count either; also when the run passed). Before each retry it waits (`--delays`, default one and five minutes), reads everything again, and runs nothing
+when the head moved or someone else started a new attempt. `--retries` (default 2) counts every attempt after the
+first, so starting it again does not reset the limit, and a lock file stops a second watcher of the same run on the
+Mac. A run passes only when the job `regressions` of its latest attempt checked every planned fixture again; the script
+does not change that. At the end it prints the gap between attempts apart from each macOS job's queue time. Its only
+write is `gh run rerun <id> --failed`; it never checks out or runs anything of the branch. `WatchRegressionsTests`
+replays the recording of the run of #275 (`scripts/fixtures/watch-regressions/pr-275.json`): its build got no runner,
+which the script finds, and its failed jobs ran again by hand 1 h 3 min 13 s after the first attempt ended, apart from
+the about 10 minutes that its batches then waited for runners. Since that branch changed the workflow, the script
+stops on it; the tests make the retries with a fake `gh`.
+
 Every pull request also builds the Linux release archives (the jobs `linux-archive (swift 6.3)` and
 `linux-archive (swift 6.4)`). `scripts/archive-skip-replay.py` measures which pull requests a rule could exempt from
 them, without changing any job: for each run of `ci.yml` on the pull request (also on a commit that a rebase replaced)
@@ -376,6 +418,26 @@ scripts/archive-skip-replay.py --base origin/main --head HEAD        # one local
 
 `ArchiveSkipReplayTests` replays a recording of 20 pull requests (`scripts/fixtures/archive-skip`) and checks
 renames, a changed lockfile and a missing merge base in a repository that it makes.
+
+Each required Linux job runs the portable unit tests and then `scripts/verify-swiftpm-runner.sh`, one after the other.
+[#359](https://github.com/RyoHirota68/xcmutate/issues/359) measures whether two parallel jobs per toolchain would give
+the required results sooner, with a pilot that changes none of the checks of pull requests:
+`.github/workflows/linux-layout-pilot.yml`, started by hand, runs one commit's Linux checks either as `ci.yml` does
+(`serial`) or as a job for each script with its own checkout and build, plus a job `pilot linux (swift X)` that passes
+only when both of its toolchain's jobs passed (`split`, with `scripts/require-jobs.sh`). Both layouts call
+`.github/workflows/linux-checks.yml`, whose task `all` runs the commands of the job `linux` of `ci.yml`
+(`LinuxLayoutPilotTests` compares them). The input `inject` makes one job of `split` fail in the first attempt or be
+skipped, to test the result jobs; a cancellation is tested by cancelling a run.
+
+```bash
+scripts/linux-layout-pilot.py dispatch --ref <full SHA> --pairs 3 --out pilot-runs.json   # one run at a time, alternating which layout comes first
+scripts/linux-layout-pilot.py compare --runs pilot-runs.json > pilot.md                   # only reads
+```
+
+`compare` times each run from its creation to the end of its two result jobs (queue, result jobs and re-run attempts
+included), and gives the longest queue, the Linux runner time and, from the logs, how many unit tests ran and which
+sections of the runner check passed, then the medians per layout and the difference per pair. Runs with an injected
+failure, of both layouts at once, or whose result jobs did not all pass are listed and left out of the medians.
 
 The jobs of `ci.yml` that run the unit tests (`unit-tests` and `linux`) end with a table of the slowest suites and the
 time of the whole run in their summary, from `scripts/slow-suites.py`; the same works on a local log
@@ -423,7 +485,8 @@ commands for an agent.
    pull request says why each of those changed, and the review reads them first ([REVIEW.md](REVIEW.md)).
 5. **The regressions**, when the script lists `regressions` (a change to what decides a verdict). They must pass before the
    merge, on a pushed commit of the branch: `gh workflow run regressions.yml --ref <branch>`, and the pull request links the
-   run. When no macOS runner is free, `scripts/verify-regressions.sh` (all fixtures, in a slot of
+   run. When a macOS job of the run got no runner, `scripts/watch-regressions.py <run id> --head <SHA>
+   --retry-unassigned` runs its failed jobs again ([Time on GitHub's runners](#time-on-githubs-runners)). When no macOS runner is free, `scripts/verify-regressions.sh` (all fixtures, in a slot of
    `scripts/heavy-slot.py`) on a Mac on the same commit does instead, and the pull request quotes its result. A later
    push that changes what decides a verdict needs a new run. A rebase on a newer `main` alone does not, unless it
    needed a conflict in what decides a verdict to be resolved by hand: the release runs all of them on its commit,
@@ -435,6 +498,10 @@ commands for an agent.
    needs macOS goes into the list `EXCLUDED` of that script, with the reason. `swift test` with every unit test runs in `unit-tests` on macOS,
    which is not required because hosted macOS runners are often all busy: a pull request merged before it ran quotes
    the result of `swift test` on a Mac, on the commit as rebased on `main`, and a failed `unit-tests` stops the merge.
+   Before pushing, `scripts/run-checks.py swift-test` (in a slot of `scripts/heavy-slot.py`) records that result for
+   the commit; when it was not run, `scripts/verify-pr.py <number> --head <SHA> --run --checkout <dir>` runs it on a
+   Mac if `unit-tests` gave no evidence for the head. Either way the plan's verification line is what the description
+   quotes.
    After step 5, `scripts/merge-when-ready.py <number> --head <SHA>` (in the background) merges only the commit `--head`
    names, the pushed head that the checks and the regressions were judged for. It waits for the required checks of
    that commit, runs again a required job that no runner took and waits for its workflow run to end, stops with the

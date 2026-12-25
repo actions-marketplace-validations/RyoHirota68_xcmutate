@@ -223,6 +223,53 @@ import Testing
         #expect(stale.plan["status"] as? String == "incomplete")
     }
 
+    /// The local result of swift-test and GitHub's unit-tests are given apart, with a line to paste: a local pass
+    /// stands for a job that no runner took, never for one that failed; a run of part of the tests, or not on macOS,
+    /// is no evidence.
+    @Test func aLocalSwiftTestIsGivenApartFromGitHub() throws {
+        let annotations = [["message": "The job was not acquired by Runner of type hosted even after multiple attempts"]]
+        let notAcquired = try Self.responses(
+            diff: "pr-294.diff", checkRuns: Self.linuxPassed + [Self.checkRun(3, "unit-tests", "completed", "cancelled", annotations: 1)],
+            extra: ["repos/owner/repo/check-runs/3/annotations": annotations])
+        let full: [String: Any] = ["check": "swift-test", "commit": Self.head, "result": "passed", "clean": true,
+                                   "platform": "macOS", "full": true, "tests": 1034,
+                                   "line": "1034 tests: ✔ Test run with 1034 tests in 96 suites passed after 68.5 seconds."]
+        let local = try Self.plan(notAcquired, local: [full])
+        #expect(local.status(of: "macos-unit-tests") == "passed", "\(local.output)")
+        let unitTests = try #require(local.plan["macosUnitTests"] as? [String: Any], "\(local.output)")
+        #expect(unitTests["sha"] as? String == Self.head)
+        #expect((unitTests["local"] as? [String: Any])?["outcome"] as? String == "passed")
+        #expect((unitTests["local"] as? [String: Any])?["tests"] as? Int == 1034)
+        #expect((unitTests["github"] as? [String: Any])?["status"] as? String == "not-run")
+        #expect((unitTests["line"] as? String)?.hasPrefix(
+            "`swift test` on macOS at \(Self.head): passed on a local Mac, 1034 tests; GitHub `unit-tests`: not-run") == true,
+                "\(unitTests)")
+        let markdown = try Self.plan(notAcquired, local: [full], json: false)
+        #expect(markdown.output.contains("Verification line for the description"), "\(markdown.output)")
+        #expect(markdown.output.contains("- `swift test` on macOS at \(Self.head): passed on a local Mac, 1034 tests"))
+
+        for (label, changed, words) in [
+            ("part of the tests", ["full": false] as [String: Any], "part of the tests"),
+            ("Linux", ["platform": "Linux"], "a run on Linux, not on macOS"),
+        ] {
+            let partial = try Self.plan(notAcquired, local: [full.merging(changed) { $1 }])
+            #expect(partial.status(of: "macos-unit-tests") == "not-run", "\(label): \(partial.output)")
+            #expect((partial.items["macos-unit-tests"]?["evidence"] as? String)?.contains(words) == true,
+                    "\(label): \(partial.output)")
+            #expect(((partial.plan["macosUnitTests"] as? [String: Any])?["local"] as? [String: Any])?["outcome"]
+                    as? String == "unusable", "\(label)")
+        }
+
+        // A failed job stays failed beside a local pass, and the line says both
+        let failed = try Self.plan(Self.responses(diff: "pr-294.diff", checkRuns: Self.linuxPassed
+                                                  + [Self.checkRun(3, "unit-tests", "completed", "failure")]),
+                                   local: [full])
+        #expect(failed.status(of: "macos-unit-tests") == "failed", "\(failed.output)")
+        #expect(((failed.plan["macosUnitTests"] as? [String: Any])?["line"] as? String)?
+                    .contains("passed on a local Mac, 1034 tests; GitHub `unit-tests`: failed") == true, "\(failed.output)")
+        #expect(failed.plan["status"] as? String == "attention")
+    }
+
     /// As merge-when-ready.py (#343): a job that is not required, cancelled before it started in a workflow run
     /// started by hand, tested nothing and is a warning, not an item; one that ran on a runner (cancelled at its
     /// timeout) or one of a run that a push started is an item that needs attention.
@@ -469,6 +516,13 @@ import Testing
         #expect((result.items["merge:regressions"]?["evidence"] as? String)?.contains("not counted") == true)
         let next = result.items["merge:regressions"]?["next"] as? String ?? ""
         #expect(!next.contains("gh workflow run regressions.yml") && next.contains("scripts/verify-regressions.sh"), "\(next)")
+        // The same for scripts/regression-batches.py, which decides the job regressions of such a run
+        var batches = try Self.responses(diff: "pr-292.diff", checkRuns: Self.linuxPassed,
+                                         regressions: [Self.workflowRun(81, "Regressions of fix")])
+        batches["diff:" + Self.pulls] = (batches["diff:" + Self.pulls] as? String ?? "")
+            + "diff --git a/scripts/regression-batches.py b/scripts/regression-batches.py\n"
+            + "--- a/scripts/regression-batches.py\n+++ b/scripts/regression-batches.py\n@@ -1,1 +1,1 @@\n-a\n+b\n"
+        #expect(try Self.plan(batches).status(of: "merge:regressions") == "missing")
     }
 
     /// The local command keeps run-checks.py's status, and the dispatch names the base branch, whose workflow counts.
@@ -523,6 +577,58 @@ import Testing
                                            Self.checkRun(7, "regressions", "completed", "failure", runID: 85)],
             regressions: [Self.workflowRun(85, "Regressions of fix", conclusion: "failure")]))
         #expect(failed.status(of: "merge:regressions") == "failed", "\(failed.output)")
+    }
+
+    /// A newer run of one fixture on the head, to look into it, neither replaces the run of all fixtures nor stands
+    /// for it.
+    @Test func aRunOfOneFixtureDoesNotDecideTheRegressions() throws {
+        let checkRuns = Self.linuxPassed + [
+            Self.checkRun(5, "regressions (1: Shapes and 6 more)", "completed", "success", runID: 85),
+            Self.checkRun(6, "regressions", "completed", "success", runID: 85),
+            Self.checkRun(7, "regressions (1: Shapes)", "completed", "success", runID: 86),
+            Self.checkRun(8, "regressions", "completed", "skipped", runID: 86)]
+        let whole = Self.workflowRun(85, "Regressions of fix")
+        let one = Self.workflowRun(86, "Regressions of fix (only Shapes)")
+        let both = try Self.plan(Self.responses(diff: "pr-292.diff", checkRuns: checkRuns, regressions: [one, whole]))
+        #expect(both.status(of: "merge:regressions") == "passed", "\(both.output)")
+        let onlyOne = try Self.plan(Self.responses(diff: "pr-292.diff", checkRuns: Array(checkRuns.prefix(2) + checkRuns.suffix(2)),
+                                                   regressions: [one]))
+        #expect(onlyOne.status(of: "merge:regressions") != "passed", "\(onlyOne.output)")
+        #expect((onlyOne.items["merge:regressions"]?["evidence"] as? String)?.contains("one fixture") == true,
+                "\(onlyOne.output)")
+        // A run of one fixture whose plan refused the name: its failed check says how to pass over it
+        let refusedFixture = try Self.plan(Self.responses(
+            diff: "docs-only.diff",
+            checkRuns: Self.linuxPassed + [Self.checkRun(9, "plan", "completed", "failure", runID: 88)],
+            regressions: [Self.workflowRun(88, "Regressions of fix (only Shpaes)", conclusion: "failure")]))
+        let hint = refusedFixture.items["check-run:plan:9"]?["next"] as? String ?? ""
+        #expect(hint.contains("refused input") && hint.contains("--ignore-check plan@9"), "\(refusedFixture.output)")
+        // The newest run of all fixtures on the head decides, also when its plan failed: a new run replaces it
+        let refusedWhole = try Self.plan(Self.responses(
+            diff: "pr-292.diff",
+            checkRuns: Array(checkRuns.prefix(4)) + [Self.checkRun(9, "plan", "completed", "failure", runID: 87),
+                                                     Self.checkRun(10, "regressions", "completed", "failure", runID: 87)],
+            regressions: [Self.workflowRun(87, "Regressions of fix", conclusion: "failure"), whole]))
+        #expect(refusedWhole.status(of: "merge:regressions") == "failed", "\(refusedWhole.output)")
+        // Replaced by a newer run that passed, its failed plan still stops merge-when-ready.py: an item says how
+        let replaced = try Self.plan(Self.responses(
+            diff: "pr-292.diff",
+            checkRuns: Array(checkRuns.prefix(4)) + [Self.checkRun(9, "plan", "completed", "failure", runID: 84),
+                                                     Self.checkRun(10, "regressions", "completed", "failure", runID: 84)],
+            regressions: [whole, Self.workflowRun(84, "Regressions of fix", conclusion: "failure")]))
+        #expect(replaced.status(of: "merge:regressions") == "passed", "\(replaced.output)")
+        for id in [9, 10] {
+            let next = replaced.items["check-run:\(id == 9 ? "plan" : "regressions"):\(id)"]?["next"] as? String ?? ""
+            #expect(next.contains("--ignore-check plan@9") && next.contains("--ignore-check regressions@10"),
+                    "\(replaced.output)")
+        }
+        // Also when the plan ran out of time
+        let timedOut = try Self.plan(Self.responses(
+            diff: "pr-292.diff",
+            checkRuns: Array(checkRuns.prefix(4)) + [Self.checkRun(9, "plan", "completed", "timed_out", runID: 84),
+                                                     Self.checkRun(10, "regressions", "completed", "failure", runID: 84)],
+            regressions: [whole, Self.workflowRun(84, "Regressions of fix", conclusion: "failure")]))
+        #expect(timedOut.items["check-run:regressions:10"] != nil, "\(timedOut.output)")
     }
 
     /// A pull request whose head repository GitHub does not name (a deleted fork) is taken for a fork.
