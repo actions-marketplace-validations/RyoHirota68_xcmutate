@@ -88,13 +88,13 @@ import Testing
             #expect(release.contains("  \(name) "), "\(name): \(result.output)")
             #expect(!parts[0].contains("  \(name) "), "\(name): \(result.output)")
         }
-        // Self-mutation runs on the lines of the pull request; the release still runs it on its whole diff
+        // Self-mutation runs on the lines of the pull request; the release looks for those runs instead of running it
         #expect(!release.contains("  self-mutation "), "\(result.output)")
         #expect(parts[0].contains("  self-mutation          scripts/self-mutation.sh, as scripts/run-checks.py self-mutation"),
                 "\(result.output)")
         let names = try Self.run(["--release-names"])
         #expect(names.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                == "fixture fixture-one-process generated-programs public-corpus self-mutation muter muter-shared compare-reports")
+                == "fixture fixture-one-process generated-programs public-corpus muter muter-shared compare-reports")
     }
 
     /// The regressions run on GitHub by hand before the merge of a change to what decides a verdict, and only then.
@@ -203,6 +203,20 @@ import Testing
         #expect(!result.output.contains("measure-load"), "\(result.output)")
         #expect(!result.output.contains("must pass before the merge"), "\(result.output)")
         #expect(!result.output.contains("regressions.yml"), "\(result.output)")
+    }
+
+    /// The texts that scripts/generate-agent-guide.py compiles in are documents: words such as "--reuse" or
+    /// "sharedProcess" in a changed line of them ask for no check of what a run does. The same line in code does.
+    @Test(arguments: ["Sources/MutatorRunner/AgentGuideText.swift", "Sources/MutatorRunner/AgentSkillText.swift",
+                      "Sources/MutatorRunner/AgentTaskText.swift"])
+    func theWordsOfAGeneratedTextAskForNoCheck(path: String) throws {
+        let line = "When a run takes minutes, add `--reuse`, `--shared-process` (sharedProcess) and `--time-limit` with `--resume`."
+        let generated = try Self.runOnDiff(Self.diff(path, removed: ["Read the report."], added: [line]), names: true)
+        #expect(generated.status == 0, "\(generated.output)")
+        #expect(generated.output.trimmingCharacters(in: .whitespacesAndNewlines) == "", "\(path): \(generated.output)")
+        let code = try Self.runOnDiff(Self.diff("Sources/MutatorRunner/RunSession.swift", removed: ["        let a = 1"],
+                                                added: ["        let sharedProcess = options.reuse && resume"]), names: true)
+        #expect(code.output.contains("reuse"), "\(code.output)")
     }
 
     /// The regressions compare reports, which hold no help text and no comment: a change of only those in any folder

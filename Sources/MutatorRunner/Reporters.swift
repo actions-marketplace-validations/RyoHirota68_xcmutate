@@ -238,10 +238,7 @@ public struct AgentReport: Encodable {
 
         // When the tests were narrowed, say "among the selected tests" (other tests may reach or detect it)
         let selected: String? = report.testSelection.flatMap { selection in
-            let skipped = selection.skipTesting ?? []
-            if selection.onlyTesting.isEmpty, skipped.isEmpty { return nil }
-            return (selection.onlyTesting.isEmpty ? "all tests" : selection.onlyTesting.joined(separator: ", "))
-                + (skipped.isEmpty ? "" : " except " + skipped.joined(separator: ", "))
+            ReportText.restricted(report) ? selection.testsDescription : nil
         }
         let among = selected.map { "Among the selected tests (\($0)), " } ?? ""
         fixes = [
@@ -402,8 +399,7 @@ public enum TextReport {
             out.append(reuse.reusedCount > 0 ? "  reused: \(reuse.reusedCount) Killed results from earlier runs" : "  reused: nothing (\(reuse.refusal ?? "no stored result applies"))")
         }
         if let selection = report.testSelection {
-            var tests = selection.onlyTesting.isEmpty ? "all tests" : selection.onlyTesting.joined(separator: ", ")
-            if let skipped = selection.skipTesting, !skipped.isEmpty { tests += " except " + skipped.joined(separator: ", ") }
+            let tests = selection.testsDescription
             // "tests (all): all tests" said the same thing twice and left the parenthesis unexplained
             let how: String
             switch selection.mode {
@@ -524,7 +520,7 @@ enum DeclarationText {
 
 enum ReportText {
     static func restricted(_ report: RunReport) -> Bool {
-        report.testSelection.map { !$0.onlyTesting.isEmpty || !($0.skipTesting ?? []).isEmpty } ?? false
+        report.testSelection.map { !$0.onlyTesting.isEmpty || !($0.skipTesting ?? []).isEmpty || $0.chosenPerShard == true } ?? false
     }
 
     /// Short versions of the operator obligations for the gaps displayed by human-readable reports.
@@ -543,9 +539,22 @@ enum ReportText {
         }
         switch result.infection {
         case .infected: return "A test input changes this value and no test fails: assert on the result it leads to, or accept the mutant if no result can differ."
-        case .notInfected: return "No test input changes this value. " + operatorStep(result.mutant.operator)
-        case nil: return operatorStep(result.mutant.operator)
+        case .notInfected:
+            if let input = boundaryInput(result.mutant) { return "No test input changes this value. Try \(input), and assert on the result." }
+            return "No test input changes this value. " + operatorStep(result.mutant.operator)
+        case nil:
+            if let input = boundaryInput(result.mutant) { return "Test the exact boundary and assert on the result: for example \(input)." }
+            return operatorStep(result.mutant.operator)
         }
+    }
+
+    /// For a `boundary` mutant of a comparison of a name with an integer literal, the input at which the two operators
+    /// differ: `totalPrice = 5_000, where `>=` and `>` differ`. Read from the recorded expression (`BoundaryInput`);
+    /// nil for any other mutant. It names the input, not what the result must be: neither the code nor the mutant says that.
+    static func boundaryInput(_ mutant: Mutant) -> String? {
+        guard mutant.operator == .boundary,
+              let found = BoundaryInput.suggestion(expression: mutant.originalExpression, operator: mutant.original) else { return nil }
+        return "\(found.name) = \(found.literal), where `\(mutant.original)` and `\(mutant.replacement)` differ"
     }
 
     /// What a test must do for each kind of change, in short.
