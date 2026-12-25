@@ -158,9 +158,21 @@ calls.
    that commit as `base` counts, and so does a line of `.build/checks/results.jsonl` given with `--local`, on a clean
    tree with the tool built from the head; a run that failed only on Survived mutants counts as passed when the
    description of the pull request explains each of them; of the local lines at one head, the newest decides. A pull
-   request that changes only tests gets no row, and no pull request's run mutates the lines of earlier ones again: a
-   later pull request that rewrites or removes a test that killed an earlier mutant is not caught here
-   ([#435](https://github.com/RyoHirota68/xcmutate/issues/435)). The
+   request that changes only tests gets no row, and no pull request's run mutates the lines of earlier ones again.
+   A later commit that rewrites or removes a test that killed one of those mutants is caught only in part
+   ([#435](https://github.com/RyoHirota68/xcmutate/issues/435)): `scripts/run-checks.py` records the tests that
+   detected each mutant (`killed` in `results.jsonl`: Killed, Crash or Timeout), and the report lists, per pull
+   request, the mutants whose test is declared in a Swift file of `Tests/` that a commit of `main` after the pull
+   request's merge base changed (not one of its own, nor one its head had) (all of them when another input of the tests changed: a file of `Tests/` that is not
+   Swift, `Fixtures/`, `scripts/fixtures/`, `Package.swift`, `Package.resolved`), with one `scripts/self-mutation.sh --only` command that
+   runs them all again in a worktree at the candidate. Give that worktree's `.build/self-mutation` with
+   `--self-mutation-dir`: a row passes when each of its mutants is detected there, and fails on one that Survived or
+   is NotReached. A key that names no mutant at the candidate (its code, file or declaration changed) leaves the row
+   incomplete, and so does a run again that ended without a report (the tool refuses `--only` when none of the keys
+   names a mutant any more); a run of self-mutation at the candidate since the pull request's merge base answers it,
+   and the report prints that command. A pull request whose run records no killing tests (a run of `checks.yml`, or a record older than this)
+   is listed as not checked, and does not stop the release; neither is a helper of the tests changed in another file
+   seen. The
    report prints, for each pull request without such a
    run, the command that runs only that one (`gh workflow run checks.yml -f ref=<head> -f base=<merge base> -f
    checks=self-mutation`, or `scripts/run-checks.py --base <merge base> self-mutation` in a worktree at the head).
@@ -187,8 +199,12 @@ calls.
    the line's start and end, with as many Survived mutants as the line counts), so keep that folder with
    `results.jsonl` ([#434](https://github.com/RyoHirota68/xcmutate/issues/434)). Otherwise stop the release: a new pull request adds
    the tests or accepts the equivalent mutants, and then a pass at the candidate since the failed pull request's
-   merge base replaces the failure (the report prints that command). Pull requests merged by
-   `scripts/merge-batch.py` were checked on a batch commit, which does not count for them yet
+   merge base replaces the failure (the report prints that command). A pull request merged by
+   `scripts/merge-batch.py` counts with the self-mutation of its batch commit, which `batches.jsonl` records (give it
+   with `--batches`, the file or its directory: `XCMUTATE_MERGE_BATCH_DIR`, by default `/tmp/xcmutate-merge-batch`, so
+   keep a copy): that run mutated the lines of the whole batch since its `main`, with the tests of the whole batch. It
+   counts only when every pull request of the batch was merged; when only the first ones were (`unchecked`), tests of
+   the others may have killed its mutants, and its row is incomplete until it gets a run of its own
    ([#436](https://github.com/RyoHirota68/xcmutate/issues/436)).
    For a candidate whose `scripts/checks-for-change.py --release-names` still lists self-mutation (a commit before
    this change), the report asks for it on the whole diff instead, and `--self-mutation-dir <dir>` judges a directory

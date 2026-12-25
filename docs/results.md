@@ -53,6 +53,7 @@ The kind of change is the operator name in the report (`boundary` above). [opera
 | `negation-removal`, `boolean-literal`, `return-negation` | A Boolean is flipped | An assertion on the Boolean, or on what depends on it |
 | `arithmetic`, `compound-assignment` | `+` ↔ `-`, `*` ↔ `/` | An assertion on the computed value, with inputs for which the two operations differ (not 0 or 1) |
 | `bitwise`, `bitwise-assignment` | `&` ↔ `\|`, `<<` ↔ `>>`, or a `~` dropped | An assertion on the computed value, with operands for which the two operations differ: a bit set in only one operand, a shift that is not 0 |
+| `decode-if-present-nil`, `decode-wrong-key`, `decode-error-to-nil` | In a hand-written `init(from:)`, a field's value is lost, read from another key, or its decoding error becomes `nil` | An assertion on each decoded property with a payload whose fields have distinct values, and a test that expects an error for a payload with the field missing or of the wrong type |
 | `argument-removal` | An argument is left out, so the parameter's default value is used | An assertion on what the setting changes, with a value other than the default |
 | `min-max` | `min` ↔ `max` | Inputs whose minimum and maximum differ, and an assertion on the result |
 | `return-value`, `implicit-return-value`, `return-case`, `nil-coalescing-default`, `try-optional-nil` | Another value is returned or used | An assertion on the returned value itself, not only that the call succeeds |
@@ -71,7 +72,7 @@ When the report lists a declaration as *pseudo-tested*, the tests reach it but n
 Some mutants are *equivalent*: no input gives a different result. For example, `>` turned into `>=` where both branches return the same value when the two sides are equal. Do not write a test that pins an implementation detail to detect it. Record it with a reason:
 
 ```bash
-xcmutate accept '<key>' --reason "equivalent: both branches return the same value when a == b"
+xcmutate accept '<key>' --reason "equivalent: both branches return the same value when a and b are equal"
 ```
 
 The key and the reason go into `xcmutate.accepted.json` at the root of the repository. Commit it and review it like code ([usage.md](usage.md#accept)). Before you accept a mutant, try once to find the input that tells it apart: a mutant that looks equivalent is often a missing test.
