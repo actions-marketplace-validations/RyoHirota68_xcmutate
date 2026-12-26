@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -60,7 +60,7 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -80,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: scripts/verify-publish-release.py
@@ -103,11 +103,11 @@ jobs:
     timeout-minutes: 45
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Check out Linux example 8
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           repository: RyoHirota68/xcmutate-action-test
           ref: 13bbf12dd8849aac98daab7494a3b5e8b0ecca6f
@@ -126,7 +126,7 @@ jobs:
     env:
       XCODE_VERSION: ${{ inputs.xcode || vars.CI_XCODE || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Select Xcode
         if: env.XCODE_VERSION != ''
@@ -168,7 +168,7 @@ jobs:
     container: swift:${{ matrix.swift }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       - name: Build
         id: build
