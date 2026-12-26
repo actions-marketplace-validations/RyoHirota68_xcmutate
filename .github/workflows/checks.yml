@@ -62,7 +62,7 @@ jobs:
     outputs:
       groups: ${{ steps.plan.outputs.groups }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
@@ -91,7 +91,7 @@ jobs:
     env:
       XCODE_VERSION: ${{ inputs.xcode || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
           # self-mutation compares with origin/main or the tag of `base`
