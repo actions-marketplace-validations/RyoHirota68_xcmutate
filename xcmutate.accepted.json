@@ -204,15 +204,20 @@
       "reason" : "Equivalent: the tuples hold each mutant's offset in the list, which no two share, so no two tuples are equal and <= orders them as < does."
     },
     {
+      "acceptedAt" : "2026-12-26T13:13:03Z",
+      "key" : "Sources/MutatorRunner/RunSession.swift::RunSession.analyzeCompileErrors(in:mutants:)::boundary::41d1609e1cd82822",
+      "reason" : "Equivalent: the comparator orders mutants that the filter before it made unique by id, so no two elements it compares have the same id. For distinct ids, < and <= give the same answer, and the sorted order is the same."
+    },
+    {
       "acceptedAt" : "2026-12-26T02:23:33Z",
-      "key" : "Sources/MutatorRunner/RunSession.swift::RunSession.analyzeCompileErrors(in:mutants:)::boundary::b0b69e1e079dc94e",
-      "location" : "Sources/MutatorRunner/RunSession.swift:2012:55 < -> <=",
+      "key" : "Sources/MutatorRunner/RunSession.swift::RunSession.analyzeCompileErrors(in:mutants:)::boundary::684911df24b8af3b",
+      "location" : "Sources/MutatorRunner/RunSession.swift:2178:104 < -> <=",
       "reason" : "Equivalent: the comparator only orders the values of a dictionary keyed by mutant id, so no two elements it compares have the same id. For distinct ids, < and <= give the same answer, and the sorted order is the same."
     },
     {
       "acceptedAt" : "2026-12-26T02:23:33Z",
-      "key" : "Sources/MutatorRunner/RunSession.swift::RunSession.analyzeCompileErrors(in:mutants:)::boundary::f8c0faec986336b7",
-      "location" : "Sources/MutatorRunner/RunSession.swift:2012:104 < -> <=",
+      "key" : "Sources/MutatorRunner/RunSession.swift::RunSession.analyzeCompileErrors(in:mutants:)::boundary::c7f6a89275775532",
+      "location" : "Sources/MutatorRunner/RunSession.swift:2178:55 < -> <=",
       "reason" : "Equivalent: the comparator only orders the values of a dictionary keyed by mutant id, so no two elements it compares have the same id. For distinct ids, < and <= give the same answer, and the sorted order is the same."
     },
     {
@@ -237,6 +242,12 @@
       "key" : "Sources/MutatorRunner/TestFilterCheck.swift::TestFilterCheck.testTargets(describeOutput:)::boundary::1e30b1e73ae9e95e",
       "location" : "Sources/MutatorRunner/TestFilterCheck.swift:148:98 < -> <=",
       "reason" : "Equivalent: start is the index of a { and end that of a }, so the two are never the same index, and <= holds exactly when < does."
+    },
+    {
+      "acceptedAt" : "2026-12-26T08:21:32Z",
+      "key" : "Sources/xcmutate/XCMutate.swift::Run.checkProgressFileAgainstDefaultReports(cwd:cacheRoot:)::boundary::37a95eaccdd94d18",
+      "location" : "Sources/xcmutate/XCMutate.swift:1266:147 < -> <=",
+      "reason" : "Equivalent: the comparator only orders the entries of one directory listing, whose paths are all distinct. For distinct paths, < and <= give the same answer, and the sorted order is the same."
     }
   ],
   "keyVersion" : 2,

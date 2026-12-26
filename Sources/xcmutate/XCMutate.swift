@@ -946,10 +946,10 @@ struct OtherOptions: ParsableArguments {
     @Option(help: "Maximum number of mutants embedded in one expression (default: 12, or the config file).")
     var maxSwitchesPerExpression: Int?
 
-    @Option(help: "Maximum number of rebuilds after leaving out mutants that do not compile.")
+    @Option(help: "Maximum number of rebuilds after leaving out mutants that do not compile (a rebuild after a bisection among the mutants of a line is counted by --max-bisect-builds instead).")
     var maxRebuilds: Int = 5
 
-    @Option(help: "Maximum number of builds used to find mutants that do not compile when the compiler does not point at them.")
+    @Option(help: "Maximum number of builds used to find mutants that do not compile when the compiler does not point at them (counted apart for the bisection among the mutants of a line and for the rest).")
     var maxBisectBuilds: Int = 16
 
     @Flag(help: "Keep the .xcresult bundle of every mutant's run.")
@@ -1208,15 +1208,30 @@ struct Run: ParsableCommand {
     }
 
     static func reportOutputs(reporter: [String], report: [String], jsonOutput: String?, workURL: URL, cwd: URL) throws -> [(format: String, path: URL?)] {
-        var outputs: [(format: String, path: URL?)] = []
+        try reportDestinations(reporter: reporter, report: report, jsonOutput: jsonOutput, workURL: workURL, cwd: cwd).map { ($0.format, $0.path) }
+    }
+
+    /// A report and where it goes, with the option that sent it there (`--report json`, `--json-output`, or
+    /// `--reporter json` for the default path under the work directory).
+    struct ReportDestination {
+        var format: String
+        var path: URL?
+        var option: String
+        /// At its default path under the work directory (`report/<name>`): only `--reporter` puts a file there (a
+        /// format of `--reporter` without a file has no path).
+        var byDefault: Bool { option.hasPrefix("--reporter ") }
+    }
+
+    static func reportDestinations(reporter: [String], report: [String], jsonOutput: String?, workURL: URL, cwd: URL) throws -> [ReportDestination] {
+        var outputs: [ReportDestination] = []
         for name in reporter {
             guard Self.formats.contains(name) else { throw ValidationError("Unknown reporter: \(name) (known: \(Self.formats.joined(separator: ", ")))") }
             if name == "json", let jsonOutput {
-                outputs.append((name, URL(fileURLWithPath: jsonOutput, relativeTo: cwd)))
+                outputs.append(.init(format: name, path: URL(fileURLWithPath: jsonOutput, relativeTo: cwd), option: "--json-output"))
             } else if let file = Self.defaultFileNames[name] {
-                outputs.append((name, workURL.appendingPathComponent("report").appendingPathComponent(file)))
+                outputs.append(.init(format: name, path: workURL.appendingPathComponent("report").appendingPathComponent(file), option: "--reporter \(name)"))
             } else {
-                outputs.append((name, nil))
+                outputs.append(.init(format: name, path: nil, option: "--reporter \(name)"))
             }
         }
         for spec in report {
@@ -1225,10 +1240,10 @@ struct Run: ParsableCommand {
             let path = String(spec[spec.index(after: colon)...])
             guard Self.formats.contains(name) else { throw ValidationError("Unknown report format: \(name) (known: \(Self.formats.joined(separator: ", ")))") }
             guard !path.isEmpty else { throw ValidationError("--report \(spec): the path is empty") }
-            outputs.append((name, path == "-" ? nil : URL(fileURLWithPath: path, relativeTo: cwd)))
+            outputs.append(.init(format: name, path: path == "-" ? nil : URL(fileURLWithPath: path, relativeTo: cwd), option: "--report \(name)"))
         }
-        if jsonOutput != nil, !outputs.contains(where: { $0.format == "json" }) {
-            outputs.append(("json", URL(fileURLWithPath: jsonOutput!, relativeTo: cwd)))
+        if let jsonOutput, !outputs.contains(where: { $0.format == "json" }) {
+            outputs.append(.init(format: "json", path: URL(fileURLWithPath: jsonOutput, relativeTo: cwd), option: "--json-output"))
         }
         let onStdout = outputs.filter { $0.path == nil && $0.format != "text" }.map(\.format)
         if onStdout.count > 1 {
@@ -1237,18 +1252,47 @@ struct Run: ParsableCommand {
         return outputs
     }
 
-    func run() throws {
-        // The files that the run writes besides its reports must not be the earlier report of --retry-unresolved,
-        // which the first of them (the progress file) would empty before it is read
-        if let retryUnresolved {
-            let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            let input = Paths.canonical(URL(fileURLWithPath: retryUnresolved, relativeTo: cwd))
-            for (option, path) in [("--progress-file", reports.progressFile), ("--history", reports.history), ("--write-impact-map", reports.writeImpactMap)] {
-                if let path, Paths.canonical(URL(fileURLWithPath: path, relativeTo: cwd)) == input {
-                    throw ValidationError("--retry-unresolved \(retryUnresolved): \(option) names the same file, which this run would write over; give it another path")
-                }
+    /// Refuses two uses of one file (`FileUses`): with `rootURL`, also the config file and the accepted file at their
+    /// default paths; with `workURL`, also the reports at theirs. A given `--work-dir` counts without `workURL`.
+    /// With `involving`, only the conflicts of the use with that role.
+    func checkFileUses(rootURL: URL?, workURL: URL? = nil, involving role: String? = nil) throws {
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let work = workURL ?? workDir.map { URL(fileURLWithPath: Paths.canonical(URL(fileURLWithPath: $0, relativeTo: cwd))) }
+        if let problem = FileUses.conflict(among: try fileUses(cwd: cwd, rootURL: rootURL, workURL: work), involving: role) {
+            throw ValidationError(problem)
+        }
+    }
+
+    /// The work directory that the run will use is chosen only after the progress file is opened (choosing it takes
+    /// its lock). A progress file at a report's default path in any of the tool's work directories would empty the
+    /// report of an earlier run there, which may be this run's: refused before it is opened.
+    func checkProgressFileAgainstDefaultReports(cwd: URL, cacheRoot: URL = WorkDirectoryInfo.cacheRoot) throws {
+        guard let progressFile = reports.progressFile, workDir == nil,
+              let progress = FileUses.identity(of: URL(fileURLWithPath: progressFile, relativeTo: cwd)) else { return }
+        // The work directory that would hold it as `report/<name>`, and for an existing file (which a hard link may
+        // join to a report anywhere) every default work directory too; compared as the files are (case, hard links)
+        var candidates = [URL(fileURLWithPath: progress.canonical).deletingLastPathComponent().deletingLastPathComponent()]
+        if progress.inode != nil {
+            candidates += ((try? FileManager.default.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil)) ?? []).sorted { $0.path < $1.path }
+        }
+        for work in candidates where WorkDirectoryInfo.read(work)?.tool == ToolInfo.name {
+            let destinations = try Self.reportDestinations(reporter: reporter, report: report, jsonOutput: jsonOutput, workURL: work, cwd: cwd)
+            if let same = destinations.first(where: { destination in
+                guard destination.byDefault, let path = destination.path, let report = FileUses.identity(of: path) else { return false }
+                return report.isSame(as: progress)
+            }) {
+                throw ValidationError("--progress-file and the \(same.format) report of \(same.option) (from default) may name the same file (\(progress.canonical)), the default path of that report in a work directory of \(ToolInfo.name): only one of them would be left; give one of them another path")
             }
         }
+    }
+
+    func run() throws {
+        // Before the progress file is opened (and emptied): it must not be a file that the run reads, nor share one
+        // with another output (#477). The reports at their default paths are checked once the work directory is chosen
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let rootURL = RunSelection.root(given: root, cwd: cwd)
+        try checkFileUses(rootURL: rootURL, involving: "--progress-file")
+        try checkProgressFileAgainstDefaultReports(cwd: cwd)
         // The progress of this command alone (#479). Its file is written from the start: a run that stops early, or
         // while the reports are written, ends it with its exit code too
         let recorder = ProgressRecorder()
@@ -1260,7 +1304,11 @@ struct Run: ParsableCommand {
                 throw ValidationError("--progress-file: cannot write \(url.path): \(error.localizedDescription)")
             }
         }
-        try recorder.recording(exit: Self.progressExit) { try runAndReport(progress: recorder) }
+        try recorder.recording(exit: Self.progressExit) {
+            // The other conflicts once the progress file is open, which then ends with their exit code (64)
+            try checkFileUses(rootURL: rootURL)
+            try runAndReport(progress: recorder)
+        }
     }
 
     /// The exit code and message of `runEnd` for what the command threw.
@@ -1435,6 +1483,10 @@ struct Run: ParsableCommand {
                 throw ExitCode(ExitCodes.infrastructure)
             }
         }
+        // The reports at their default paths, as soon as the work directory is known, before old work directories are
+        // removed or anything is built: the report of a recheck must not replace the report it rechecks (its gaps
+        // without a result would be lost), nor any other input or output
+        try checkFileUses(rootURL: rootURL, workURL: workURL)
         let removeAfter = cleanUnusedAfter ?? Self.defaultCleanUnusedAfter
         for removed in WorkDirectoryInfo.removeUnused(olderThanDays: removeAfter, keeping: [workURL]) {
             let root = removed.entry.info.map { "root \($0.root)" } ?? "root unknown"
@@ -1455,13 +1507,6 @@ struct Run: ParsableCommand {
             }
         }
         let outputs = try reportOutputs(workURL: workURL, cwd: cwd)
-        // The report of the recheck must not replace the report it rechecks: its gaps without a result would be lost
-        if let retryUnresolved {
-            let input = Paths.canonical(URL(fileURLWithPath: retryUnresolved, relativeTo: cwd))
-            if let same = outputs.first(where: { $0.path.map(Paths.canonical) == input }) {
-                throw ValidationError("--retry-unresolved \(retryUnresolved): the \(same.format) report of this run would be written to the same file and replace it; give the report another path (--report \(same.format):<path>, also in the config file)")
-            }
-        }
         var copyRoot: URL?
         if copyScope == .gitRoot,
            let top = try? GitDiff.git(["-C", rootURL.path, "rev-parse", "--show-toplevel"]).trimmingCharacters(in: .whitespacesAndNewlines), !top.isEmpty {
@@ -1510,6 +1555,7 @@ struct Run: ParsableCommand {
         config.resume = resume
         config.giveUpUnfinished = workChoice?.ownUnfinishedElsewhere ?? []
         config.settings = RunProfile.settings(of: invocation.expansion)
+        config.selectTestsGiven = invocation.typed.prefix { $0 != "--" }.contains { $0 == "--select-tests" || $0.hasPrefix("--select-tests=") }
         config.reproduction = reproduction(cwd: cwd, rootURL: rootURL)
         config.narrowGate = !speed.noNarrowGate
         config.stopAtFirstFailure = !speed.noStopAtFirstFailure
@@ -1531,7 +1577,7 @@ struct Run: ParsableCommand {
         let historyURL = reports.history.map { URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL }
         config.historyPaths = Set(historyURL.map { [$0.path, Paths.canonical($0)] } ?? [])
         config.fingerprintIgnoredPaths = Set(outputs.compactMap { $0.path }.flatMap { [$0.standardizedFileURL.path, Paths.canonical($0)] }).union(config.historyPaths)
-        config.fingerprintParts = ["since=\(since ?? "")", "files=\(targetFiles.joined(separator: ","))", "maxRebuilds=\(maxRebuilds)", "shard=\(limits.shard ?? "")"]
+        config.fingerprintParts = ["since=\(since ?? "")", "files=\(targetFiles.joined(separator: ","))", "maxRebuilds=\(maxRebuilds)", "maxBisectBuilds=\(maxBisectBuilds)", "shard=\(limits.shard ?? "")"]
 
         let (gate, earlierCommit) = try Self.gate(failUnder: failUnder, failOnSurvived: failOnSurvived, baselineReport: baselineReport, cwd: cwd)
 
@@ -1916,7 +1962,9 @@ struct InitCommand: ParsableCommand {
         mode is chosen only when it gave the same verdicts and was faster per mutant; otherwise the file says \
         sharedProcess: false. Options that make verdicts weaker \
         and gates are never chosen. The reasons are printed and kept in the file as comments. The sample is taken from the \
-        files given, --path, or the current directory below the root. Trials on a simulator use a simulator of their \
+        files given, --path, or the current directory below the root, else from the --package directory below the root \
+        as run --package takes its files, when init is started where a run takes the root by itself (a package \
+        without a file to mutate stops init). Trials on a simulator use a simulator of their \
         own, created like the booted one with its privacy settings for the app, and deleted at the end.
         """
     )
@@ -1937,7 +1985,7 @@ struct InitCommand: ParsableCommand {
     var runner: TestRunner?
     @Option(help: "Config file to write (default: <root>/\(MutatorConfig.defaultName)). A path ending in .json is written as JSON, with the reasons under `_why`.")
     var config: String?
-    @Argument(help: "Swift files (relative to the current directory) that the trials mutate: the sample is taken from them. Default: the files below --path, or below the current directory when it is inside the repository, else the whole repository.")
+    @Argument(help: "Swift files (relative to the current directory) that the trials mutate: the sample is taken from them. Default: the files below --path, or below the current directory when it is inside the repository, else those of the --package directory below the root when a run started here takes the root by itself, else the whole repository.")
     var files: [String] = []
     @Option(help: "A directory whose Swift files the trials mutate (tests, generated code and the exclude patterns left out).")
     var path: String?

@@ -94,6 +94,35 @@ import Testing
     /// Staged, unstaged and untracked changes are planned as `list` selects them; a changed test file and a file of
     /// `exclude` are named as not mutated; standard output is the JSON alone; the command is the one typed, without
     /// the options of plan, and the parser of run takes it.
+    /// Two options at one file (#477) are refused by the plan as by the run: a question, no command, and the files
+    /// as they were.
+    @Test(.enabled(if: available)) func aPlanOffersNoRunWhoseOptionsShareAFile() throws {
+        try withRepository(extra: ["baseline.json": "{}\n", "xcmutate.accepted.json": "{\"accepted\": []}\n"]) { directory in
+            try append(Self.added, to: "Sources/Lib/A.swift", in: directory)
+            let result = try xcmutate(["plan", "--format", "json", "--since", "HEAD", "--package", ".", "--runner", "swiftpm",
+                                       "--baseline-report", "baseline.json", "--progress-file", "./baseline.json"], in: directory)
+            let plan = try result.plan()
+            #expect(plan["status"] as? String == "needsInput", "\(result.stdout)")
+            #expect(plan["run"] == nil)
+            let questions = try #require(plan["questions"] as? [[String: Any]])
+            #expect(questions.contains { $0["kind"] as? String == "options"
+                && ($0["question"] as? String)?.contains("--progress-file and --baseline-report name the same file") == true }, "\(questions)")
+            #expect(try String(contentsOf: directory.appendingPathComponent("baseline.json"), encoding: .utf8) == "{}\n")
+            // A conflict that validate() leaves to the run (not the progress file's): the plan refuses it as well
+            let history = try xcmutate(["plan", "--format", "json", "--since", "HEAD", "--package", ".", "--runner", "swiftpm",
+                                        "--history", "h.md", "--report", "markdown:./h.md"], in: directory).plan()
+            #expect(history["run"] == nil)
+            #expect((history["questions"] as? [[String: Any]])?.contains { ($0["question"] as? String)?
+                .contains("--history and --report markdown name the same file") == true } == true, "\(history)")
+            // The accepted file at its default path, which the plan knows from the root
+            let accepted = try xcmutate(["plan", "--format", "json", "--since", "HEAD", "--package", ".", "--runner", "swiftpm",
+                                         "--progress-file", "xcmutate.accepted.json"], in: directory).plan()
+            #expect(accepted["run"] == nil)
+            #expect((accepted["questions"] as? [[String: Any]])?.contains { ($0["question"] as? String)?
+                .contains("--progress-file and the accepted file (from default) name the same file") == true } == true, "\(accepted)")
+        }
+    }
+
     @Test(.enabled(if: available)) func aPlanSelectsTheMutantsOfListAndOffersTheRun() throws {
         try withRepository(extra: ["xcmutate.yml": "exclude:\n  - Sources/Lib/Gen.swift\n"]) { directory in
             try append(Self.added, to: "Sources/Lib/A.swift", in: directory)
@@ -156,6 +185,38 @@ import Testing
             #expect(run["commandLine"] as? String == "xcmutate run --since HEAD --package 'My Package' --runner swiftpm")
             #expect(Set(try #require((plan["mutants"] as? [String: Any])?["selectedKeys"] as? [String]))
                     == Set(try listedKeys(["--since", "HEAD", "--package", "My Package"], in: directory)))
+        }
+    }
+
+    /// init in a repository with two packages and an app, with `--package` below the root (#481): what it counts as
+    /// the package's files is what `list --package` takes from the root, a trial started there with init's arguments
+    /// lists the same keys (all of the package, relative to the repository), and an explicit `--root` still takes the
+    /// whole repository. A diff in both packages plans the package's changes only.
+    @Test(.enabled(if: available)) func initSamplesThePackageAsRunPackageTakesIt() throws {
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Other\", targets: [.target(name: \"Other\")])\n"
+        var extra = ["App/AppDelegate.swift": Self.function, "Packages/Other/Package.swift": manifest, "xcmutate.yml": "exclude:\n  - \"**/B.swift\"\n"]
+        for index in 0..<12 { extra["Packages/Other/Sources/Other/O\(index).swift"] = Self.function }
+        try withRepository(package: "Packages/Shop Kit", extra: extra) { directory in
+            let package = "Packages/Shop Kit"
+            // Every Swift file changes (sources and tests of both packages, and the app): list takes from each one
+            // that it would mutate the mutants of the added lines
+            let swift = try git(["ls-files", "*.swift"], in: directory).split(separator: "\n").map(String.init)
+            for file in swift { try append(Self.added, to: file, in: directory) }
+            let since = ["--since", "HEAD"]
+            let listed = try listedKeys(since + ["--package", package], in: directory)
+            #expect(!listed.isEmpty && listed.allSatisfy { $0.hasPrefix(package + "/") }, "\(listed)")
+            let files = Set(listed.map { $0.components(separatedBy: "::")[0] })
+            let options = ProjectSetup.Options(root: directory, configFile: directory.appendingPathComponent("xcmutate.yml"), executable: "x", cwd: directory)
+            let sample = try ProjectSetup.sampleFiles(options, exclude: ["**/B.swift"], package: package)
+            #expect(sample.narrowedToPackage && sample.files.isEmpty)
+            #expect(sample.scope.hasPrefix("the \(files.count) Swift files of the package \(package),"), "\(sample.scope) \(files)")
+            let facts = ProjectSetup.Facts(container: ("package", package), scheme: "", destination: "platform=macOS", isSimulator: false)
+            let selection = ProjectSetup.trialSelection(options, facts: facts, sample: sample)
+            #expect(Set(try listedKeys(since + selection, in: directory)) == Set(listed))
+            #expect(try listedKeys(since + ["--root", directory.path, "--package", package], in: directory).contains { $0.hasPrefix("Packages/Other/") })
+            // The plan of a pull request that changes both packages: the package's files only
+            let plan = try xcmutate(["plan", "--json"] + since + ["--package", package, "--runner", "swiftpm"], in: directory).plan()
+            #expect(Set((plan["files"] as? [String: Any])?["mutated"] as? [String] ?? []) == files, "\(plan)")
         }
     }
 
