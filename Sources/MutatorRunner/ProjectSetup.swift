@@ -40,6 +40,9 @@ public enum ProjectSetup {
         /// The executable of the tool, for the trial runs.
         public var executable: String
         public var sample = 10
+        /// The stop that the command line's signal handler reaches: an interrupt stops the commands of init (its trial
+        /// runs among them). nil: nothing stops them before they end.
+        public var stop: RunStop?
 
         /// The current directory of init (relative paths that were given are relative to it).
         public var cwd: URL
@@ -634,15 +637,99 @@ public enum ProjectSetup {
 
     /// The output of a command. `launchError`: why it could not be started (the command does not exist, say);
     /// `timedOut`: it was stopped after `timeout`.
-    static func capture(_ arguments: [String], cwd: String? = nil, timeout: TimeInterval = 600) -> (status: Int32, output: String, timedOut: Bool, launchError: String?) {
+    static func capture(_ arguments: [String], cwd: String? = nil, timeout: TimeInterval = 600,
+                        interruptedBy stop: RunStop?) -> (status: Int32, output: String, timedOut: Bool, launchError: String?) {
         let log = FileManager.default.temporaryDirectory.appendingPathComponent("\(ToolInfo.name)-init-\(UUID().uuidString).log").path
         defer { try? FileManager.default.removeItem(atPath: log) }
         do {
-            let outcome = try Subprocess.run(arguments, cwd: cwd, logPath: log, timeout: timeout)
+            let outcome = try Subprocess.run(arguments, cwd: cwd, logPath: log, timeout: timeout, interruptedBy: stop)
             return (outcome.status, (try? String(contentsOfFile: log, encoding: .utf8)) ?? "", outcome.timedOut, nil)
         } catch {
             return (-1, "", false, "\(error)")
         }
+    }
+
+    /// The workspaces, projects and `Package.swift` at the top of a directory: what a run can be given to build with
+    /// `--workspace`, `--project` or `--package`. Read from the directory listing alone.
+    public struct TopLevel: Sendable, Equatable {
+        public var workspaces: [String]
+        public var projects: [String]
+        public var hasPackage: Bool
+
+        /// The container that the setup takes by itself: the one workspace; else the one project; else the package
+        /// (under SwiftPM, the package whatever else is there). Nil when there is none, or more than one to choose from.
+        public func chosen(runner: TestRunner) -> (kind: String, path: String)? {
+            if runner == .swiftpm { return hasPackage ? ("package", ".") : nil }
+            if workspaces.count == 1 { return ("workspace", workspaces[0]) }
+            if workspaces.isEmpty, projects.count == 1 { return ("project", projects[0]) }
+            if workspaces.isEmpty, projects.isEmpty, hasPackage { return ("package", ".") }
+            return nil
+        }
+
+        /// Every candidate, as the options that name it would (`Package.swift` for the package).
+        public var all: [String] { workspaces + projects + (hasPackage ? ["Package.swift"] : []) }
+    }
+
+    /// What is at the top of `directory` (`TopLevel`).
+    public static func topLevel(of directory: URL) -> TopLevel {
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return TopLevel(workspaces: items.filter { $0.hasSuffix(".xcworkspace") }.sorted(),
+                        projects: items.filter { $0.hasSuffix(".xcodeproj") }.sorted(),
+                        hasPackage: items.contains("Package.swift"))
+    }
+
+    /// The files and folders that a workspace lists (`<FileRef location = "group:Pods/Pods.xcodeproj">`), relative to
+    /// its directory; locations of other kinds and those nested in groups are left out. Nil when the workspace cannot
+    /// be read.
+    public static func workspaceReferences(_ workspace: URL) -> [URL]? {
+        guard let text = try? String(contentsOf: workspace.appendingPathComponent("contents.xcworkspacedata"), encoding: .utf8),
+              let pattern = try? NSRegularExpression(pattern: #"location\s*=\s*"(group|container):([^"]*)""#) else { return nil }
+        return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            Range(match.range(at: 2), in: text).map { workspace.deletingLastPathComponent().appendingPathComponent(String(text[$0])).standardizedFileURL }
+        }
+    }
+
+    /// The shared schemes (`xcshareddata/xcschemes`) of a workspace or project, read from its files without running
+    /// `xcodebuild -list` (which resolves the packages); for a workspace also those of the projects it lists. Nil when
+    /// the files do not tell all the schemes that `xcodebuild` would list: a project without a shared scheme (`xcodebuild`
+    /// then makes schemes of its own, one per target, or takes a user's scheme, which a work copy of the repository does
+    /// not have when git ignores `xcuserdata`), a project that refers to a local Swift package (whose schemes `xcodebuild`
+    /// lists too) or to a folder (which may be one), and a workspace whose members are not all projects listed directly in it.
+    /// - Parameter path: the `.xcworkspace` or `.xcodeproj`, relative to `directory`.
+    public static func schemesInFiles(kind: String, path: String, directory: URL) -> [String]? {
+        let container = (path.hasPrefix("/") ? URL(fileURLWithPath: path) : directory.appendingPathComponent(path)).standardizedFileURL
+        var projects = [container]
+        if kind == "workspace" {
+            guard let text = try? String(contentsOf: container.appendingPathComponent("contents.xcworkspacedata"), encoding: .utf8),
+                  !text.contains("<Group"), !text.contains("&") else { return nil }
+            projects = []
+            // Every <FileRef location = "group:App.xcodeproj">, relative to the directory of the workspace
+            guard let pattern = try? NSRegularExpression(pattern: #"location\s*=\s*"([^"]*)""#) else { return nil }
+            for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                guard let range = Range(match.range(at: 1), in: text) else { return nil }
+                let location = String(text[range])
+                guard let colon = location.firstIndex(of: ":"), ["group", "container"].contains(location[..<colon]) else { return nil }
+                let reference = String(location[location.index(after: colon)...])
+                guard reference.hasSuffix(".xcodeproj") else { return nil }
+                projects.append(container.deletingLastPathComponent().appendingPathComponent(reference).standardizedFileURL)
+            }
+            if projects.isEmpty { return nil }
+        }
+        func shared(_ bundle: URL) -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: bundle.appendingPathComponent("xcshareddata/xcschemes").path)) ?? [])
+                .filter { $0.hasSuffix(".xcscheme") }.map { String($0.dropLast(".xcscheme".count)) }
+        }
+        // The workspace's own schemes, which it may not have
+        var names = Set(kind == "workspace" ? shared(container) : [])
+        for project in projects {
+            let found = shared(project)
+            guard !found.isEmpty,
+                  let pbxproj = try? String(contentsOf: project.appendingPathComponent("project.pbxproj"), encoding: .utf8),
+                  // A local package, as a package reference or as a folder dragged in (a folder may be one)
+                  !pbxproj.contains("XCLocalSwiftPackageReference"), !pbxproj.contains("lastKnownFileType = folder;") else { return nil }
+            names.formUnion(found)
+        }
+        return names.sorted()
     }
 
     /// The workspace, project or package at the root (or as given), and its scheme.
@@ -650,20 +737,13 @@ public enum ProjectSetup {
         if let workspace = options.workspace { return ("workspace", workspace) }
         if let project = options.project { return ("project", project) }
         if let package = options.package { return ("package", package) }
-        let items = (try? FileManager.default.contentsOfDirectory(atPath: options.root.path)) ?? []
+        let top = topLevel(of: options.root)
+        if let chosen = top.chosen(runner: runner) { return chosen }
         // SwiftPM tests a package only: a workspace or project beside it does not count
         if runner == .swiftpm {
-            guard items.contains("Package.swift") else {
-                throw Failure(phase: "discovery", "no Package.swift at the top of \(options.root.path); with \(runnerSource(options)) init sets up a Swift package: name its directory with --package")
-            }
-            return ("package", ".")
+            throw Failure(phase: "discovery", "no Package.swift at the top of \(options.root.path); with \(runnerSource(options)) init sets up a Swift package: name its directory with --package")
         }
-        let workspaces = items.filter { $0.hasSuffix(".xcworkspace") }.sorted()
-        let projects = items.filter { $0.hasSuffix(".xcodeproj") }.sorted()
-        if workspaces.count == 1 { return ("workspace", workspaces[0]) }
-        if workspaces.isEmpty, projects.count == 1 { return ("project", projects[0]) }
-        if workspaces.isEmpty, projects.isEmpty, items.contains("Package.swift") { return ("package", ".") }
-        let found = workspaces + projects + (items.contains("Package.swift") ? ["Package.swift"] : [])
+        let found = top.all
         throw Failure(phase: "discovery", found.isEmpty
             ? "no workspace, project or Package.swift at the top of \(options.root.path); name one with --workspace, --project or --package"
             : "more than one of \(found.joined(separator: ", ")) at the top of \(options.root.path); name one with --workspace, --project or --package")
@@ -678,7 +758,7 @@ public enum ProjectSetup {
     /// - Returns: the scheme, and all the schemes that `xcodebuild -list` gave (none when `--scheme` names it).
     static func scheme(_ options: Options, container: (kind: String, path: String), rootName: String? = nil) throws -> (name: String, listed: [String]) {
         if let scheme = options.scheme { return (scheme, []) }
-        let schemes = try listSchemes(root: options.root, container: container)
+        let schemes = try listSchemes(root: options.root, container: container, interruptedBy: options.stop)
         let place = "\(container.kind) \(container.path)"
         guard !schemes.isEmpty else { throw Failure(phase: "discovery", "`xcodebuild -list` lists no scheme for the \(place); name one with --scheme (a scheme that is not shared may be missing from a fresh checkout: share it in Xcode's Manage Schemes)\(packageHint(root: options.root, container: container))") }
         if schemes.count == 1 { return (schemes[0], schemes) }
@@ -696,7 +776,7 @@ public enum ProjectSetup {
     }
 
     /// The schemes that `xcodebuild -list` gives for the container under `root`.
-    static func listSchemes(root: URL, container: (kind: String, path: String)) throws -> [String] {
+    static func listSchemes(root: URL, container: (kind: String, path: String), interruptedBy stop: RunStop?) throws -> [String] {
         let cwd = container.kind == "package" ? root.appendingPathComponent(container.path).path : root.path
         // `-list` resolves the packages of a package or workspace into DerivedData and takes no -derivedDataPath; the
         // user default IDECustomDerivedDataLocation keeps it out of the default DerivedData
@@ -706,7 +786,7 @@ public enum ProjectSetup {
             PackageLockFiles.remove(under: derivedData)
         }
         let listed = capture(["/usr/bin/xcrun", "xcodebuild", "-list", "-json"] + containerArguments(container) + ["-IDECustomDerivedDataLocation=\(derivedData.path)"],
-                             cwd: cwd, timeout: 300)
+                             cwd: cwd, timeout: 300, interruptedBy: stop)
         guard listed.status == 0, let start = listed.output.firstIndex(of: "{"),
               let object = try? JSONSerialization.jsonObject(with: Data(listed.output[start...].utf8)) as? [String: Any] else {
             throw Failure(phase: "discovery", listFailure(listed, place: "\(container.kind) \(container.path)", arguments: containerArguments(container), cwd: cwd) + packageHint(root: root, container: container))
@@ -777,8 +857,8 @@ public enum ProjectSetup {
     }
 
     /// A booted iPhone simulator, or nil (then a message says how to boot one).
-    static func bootedSimulator() -> (udid: String, name: String)? {
-        let listed = capture(["/usr/bin/xcrun", "simctl", "list", "devices", "booted", "-j"], timeout: 60)
+    static func bootedSimulator(interruptedBy stop: RunStop?) -> (udid: String, name: String)? {
+        let listed = capture(["/usr/bin/xcrun", "simctl", "list", "devices", "booted", "-j"], timeout: 60, interruptedBy: stop)
         guard let object = try? JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as? [String: Any],
               let devices = object["devices"] as? [String: [[String: Any]]] else { return nil }
         for (runtime, list) in devices.sorted(by: { $0.key > $1.key }) where runtime.contains("iOS") {
@@ -788,11 +868,11 @@ public enum ProjectSetup {
         return nil
     }
 
-    static func defaultBranch(root: URL) -> String? {
-        let head = capture(["git", "-C", root.path, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], timeout: 60)
+    static func defaultBranch(root: URL, interruptedBy stop: RunStop?) -> String? {
+        let head = capture(["git", "-C", root.path, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], timeout: 60, interruptedBy: stop)
         if head.status == 0, !head.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return head.output.trimmingCharacters(in: .whitespacesAndNewlines) }
         for candidate in ["origin/main", "origin/master", "main", "master"] {
-            if capture(["git", "-C", root.path, "rev-parse", "--verify", "--quiet", candidate], timeout: 60).status == 0 { return candidate }
+            if capture(["git", "-C", root.path, "rev-parse", "--verify", "--quiet", candidate], timeout: 60, interruptedBy: stop).status == 0 { return candidate }
         }
         return nil
     }
@@ -806,18 +886,18 @@ public enum ProjectSetup {
         if let cache = options.packageCache {
             let target = derivedData.appendingPathComponent("SourcePackages")
             try FileManager.default.createDirectory(at: derivedData, withIntermediateDirectories: true)
-            let copy = try Subprocess.run(["/bin/cp", "-cR", resolved(cache, options).path, target.path], logPath: log.path)
+            let copy = try Subprocess.run(["/bin/cp", "-cR", resolved(cache, options).path, target.path], logPath: log.path, interruptedBy: options.stop)
             guard copy.status == 0 else { throw Failure(phase: "build", "the package cache \(cache) could not be copied (log: \(log.path))") }
         }
         var arguments = ["/usr/bin/xcrun", "xcodebuild", "build-for-testing"] + containerArguments(container)
         arguments += ["-scheme", facts.scheme, "-destination", facts.destination, "-derivedDataPath", derivedData.path, "COMPILER_INDEX_STORE_ENABLE=NO"]
         arguments += options.buildArguments
-        let outcome = try Subprocess.run(arguments, cwd: cwd, logPath: log.path, timeout: 3600)
+        let outcome = try Subprocess.run(arguments, cwd: cwd, logPath: log.path, timeout: 3600, interruptedBy: options.stop)
         // A scheme named with --scheme was not listed: list the others when a message names them
         func withOtherSchemes() -> Facts {
             var named = facts
             if options.scheme != nil, named.otherSchemes.isEmpty {
-                named.otherSchemes = ((try? listSchemes(root: root, container: container)) ?? []).filter { $0 != facts.scheme }
+                named.otherSchemes = ((try? listSchemes(root: root, container: container, interruptedBy: options.stop)) ?? []).filter { $0 != facts.scheme }
             }
             return named
         }
@@ -877,12 +957,12 @@ public enum ProjectSetup {
     /// `<directory>/discovery-prepare.log`; when the command fails, the copy is removed and the log stays. Without a
     /// command, only the copy is made.
     static func preparedCopy(_ options: Options, command: String?, directory: URL) throws -> RunLayout {
-        let top = (try? Subprocess.capture(["/usr/bin/git", "-C", options.root.path, "rev-parse", "--show-toplevel"], timeout: 60))
+        let top = (try? Subprocess.capture(["/usr/bin/git", "-C", options.root.path, "rev-parse", "--show-toplevel"], timeout: 60, interruptedBy: options.stop))
             .flatMap { $0.status == 0 ? $0.output.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
         let layout = RunLayout(root: options.root, copyRoot: top.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) },
                                workDirectory: directory.appendingPathComponent("discovery"))
         do {
-            _ = try WorkCopy.create(from: layout.copyRoot, to: layout.sourceDirectory)
+            _ = try WorkCopy.create(from: layout.copyRoot, to: layout.sourceDirectory, interruptedBy: options.stop)
         } catch {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent("discovery"))
             throw Failure(phase: "prepare", "the copy of the project for the discovery build could not be made: \(error)")
@@ -890,7 +970,7 @@ public enum ProjectSetup {
         guard let command else { return layout }
         let log = directory.appendingPathComponent("discovery-prepare.log")
         let outcome = try Subprocess.run(["/bin/sh", "-c", command], cwd: layout.rootInCopy.path,
-                                         environment: [RunSession.originalRootEnvironmentVariable: options.root.path], logPath: log.path, timeout: 3600)
+                                         environment: [RunSession.originalRootEnvironmentVariable: options.root.path], logPath: log.path, timeout: 3600, interruptedBy: options.stop)
         guard outcome.status == 0, !outcome.timedOut else {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent("discovery"))
             let tail = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").suffix(8).map { "\n    " + String($0.prefix(400)) }.joined()
@@ -1005,7 +1085,7 @@ public enum ProjectSetup {
             return ([], "the whole repository (give Swift files or --path <directory> to take it from the code you work on)")
         }
         guard !directory.isEmpty else { return ([], "the whole repository") }
-        let listed = capture(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard", "--", "\(directory)/*.swift"], timeout: 120)
+        let listed = capture(["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard", "--", "\(directory)/*.swift"], timeout: 120, interruptedBy: options.stop)
         let paths = listed.output.split(separator: "\0").map(String.init).filter { $0.hasSuffix(".swift") }
         let selection = FileSelector.select(paths: paths, patterns: exclude) { try? String(contentsOf: options.root.appendingPathComponent($0), encoding: .utf8) }
         guard !selection.included.isEmpty else {
@@ -1032,7 +1112,7 @@ public enum ProjectSetup {
         arguments += files
         let log = work.appendingPathComponent("\(label).log")
         let started = Date()
-        let outcome = (try? Subprocess.run(arguments, cwd: options.root.path, logPath: log.path, timeout: 6 * 3600))
+        let outcome = (try? Subprocess.run(arguments, cwd: options.root.path, logPath: log.path, timeout: 6 * 3600, interruptedBy: options.stop))
         var trial = Trial(exitCode: outcome?.status ?? -1)
         trial.wallSeconds = Date().timeIntervalSince(started)
         let trialWork = work.appendingPathComponent("work-\(label)")
@@ -1349,7 +1429,7 @@ public enum ProjectSetup {
         }
         if let workDir = options.workDir,
            let refusal = WorkDirectoryGuard.refusal(directory: resolved(workDir, options), root: options.root, copyRoot: nil,
-                                                    ignoredByGit: { WorkDirectoryGuard.gitIgnores($0, in: options.root) }) {
+                                                    ignoredByGit: { WorkDirectoryGuard.gitIgnores($0, in: options.root, interruptedBy: options.stop) }) {
             throw Failure(phase: "setup", refusal.description)
         }
         // Init's work: in the work directory given, else in a directory of its own in the temporary directory
@@ -1364,11 +1444,11 @@ public enum ProjectSetup {
             } catch let busy as WorkDirectoryLock.Busy {
                 throw Failure(phase: "setup", busy.description)
             }
-            WorkDirectoryInfo.write(to: base, root: options.root)
+            WorkDirectoryInfo.write(to: base, root: options.root, interruptedBy: options.stop)
         }
         defer { workLock?.release() }
         removeOrphanWork(in: base)
-        let removed = SimulatorWorkers.removeOrphans()
+        let removed = SimulatorWorkers.removeOrphans(interruptedBy: options.stop)
         if !removed.isEmpty { say("removed \(removed.count) simulators left by earlier runs of \(ToolInfo.name): \(removed.joined(separator: ", "))") }
         let work = base.appendingPathComponent("\(workPrefix)\(getpid())")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
@@ -1385,7 +1465,7 @@ public enum ProjectSetup {
         /// A full disk, said as such: it shows as a command, a build or a trial that fails, or a file not written.
         func diskFull(_ error: Error, logs: [String] = []) -> Failure? {
             guard saysDiskFull("\(error)") || logs.contains(where: { saysDiskFull($0, errorLinesOnly: true) }) else { return nil }
-            let used = WorkDirectoryInfo.formatSize(WorkDirectoryInfo.size(of: work, timeout: 60))
+            let used = WorkDirectoryInfo.formatSize(WorkDirectoryInfo.size(of: work, timeout: 60, interruptedBy: options.stop))
             return Failure(phase: "disk", "the disk is full (No space left on device; \(freeSpace(at: work).map { "\($0) free" } ?? "free space unknown") on the volume of \(base.path)). init needs room for a build and two work copies of the project (\(used) when it stopped; removed now). Free some space, or give --work-dir on a volume with more room. What failed: \(error)")
         }
 
@@ -1454,7 +1534,7 @@ public enum ProjectSetup {
         if destination == nil {
             if container.kind == "package" {
                 destination = "platform=macOS"
-            } else if let booted = bootedSimulator() {
+            } else if let booted = bootedSimulator(interruptedBy: options.stop) {
                 destination = "id=\(booted.udid)"
                 isSimulator = true
                 say("simulator: \(booted.name) (\(booted.udid)), booted")
@@ -1466,7 +1546,7 @@ public enum ProjectSetup {
         facts.otherSchemes = listedSchemes.filter { $0 != scheme }
         facts.runner = runner
         facts.onLinux = onLinux
-        facts.defaultBranch = defaultBranch(root: options.root)
+        facts.defaultBranch = defaultBranch(root: options.root, interruptedBy: options.stop)
         facts.buildArguments = options.buildArguments
         facts.prepare = options.prepare
         facts.removedBesidePackage = removedBesidePackage
@@ -1474,10 +1554,10 @@ public enum ProjectSetup {
         facts.skipTesting = options.skipTesting
         facts.packageCache = options.packageCache.map { forFile($0, options) }
         facts.workDir = options.workDir.map { forFile($0, options) }
-        facts.impactMap = impactMapPath(root: options.root) { WorkDirectoryGuard.gitIgnores($0, in: options.root) }
-        let simulator = facts.isSimulator ? SimulatorCheck.simulator(forDestination: facts.destination) : nil
+        facts.impactMap = impactMapPath(root: options.root) { WorkDirectoryGuard.gitIgnores($0, in: options.root, interruptedBy: options.stop) }
+        let simulator = facts.isSimulator ? SimulatorCheck.simulator(forDestination: facts.destination, interruptedBy: options.stop) : nil
         if let simulator, options.destination == nil || facts.destination.hasPrefix("id=") {
-            let json = SimulatorWorkers.listJSON()
+            let json = SimulatorWorkers.listJSON(interruptedBy: options.stop)
             facts.fileDestination = json.flatMap { SimulatorCheck.destinationByName(udid: simulator.udid, simctlJSON: $0) }
         }
         // The trials read the project's config file for what to mutate, not for how to run (that is what is being chosen)
@@ -1522,11 +1602,11 @@ public enum ProjectSetup {
             // the privacy settings of the user's simulator for the app, as the worker simulators of a run get them
             var trialFacts = facts
             if let simulator {
-                if let device = try? SimulatorWorkers.create(count: 1, like: simulator.udid).first {
+                if let device = try? SimulatorWorkers.create(count: 1, like: simulator.udid, interruptedBy: options.stop).first {
                     created = device.udid
                     trialFacts.destination = "id=\(device.udid)"
                     let hosts = hostBundleIdentifiers(derivedData: work.appendingPathComponent("DerivedData"))
-                    facts.workerPrivacyProblem = SimulatorWorkers.copyPrivacy(from: simulator.udid, to: [device.udid], bundles: hosts)
+                    facts.workerPrivacyProblem = SimulatorWorkers.copyPrivacy(from: simulator.udid, to: [device.udid], bundles: hosts, interruptedBy: options.stop)
                     if let problem = facts.workerPrivacyProblem { say("the privacy settings of \(simulator.name) could not all be given to another simulator: \(problem)") }
                 } else {
                     facts.workerPrivacyProblem = "no simulator like \(simulator.name) could be created"

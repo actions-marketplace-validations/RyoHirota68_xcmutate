@@ -10,7 +10,7 @@ import MutatorCore
 ///
 /// | Condition | How it is checked |
 /// |---|---|
-/// | The same tool and the same way of building and testing | Tool version, Xcode version, scheme, destination, test plan, build and test arguments, build settings, prepare command and test selection are hashed into `environment` |
+/// | The same tool and the same way of building and testing | Tool version, toolchain version (`xcodebuild -version`; with `--runner swiftpm` also `swift --version`), and `BuildTestIdentity` (runner, project or package, scheme, destination, test plan, filters, build and test arguments, build settings, prepare command and test selection) are hashed into `environment`. When the toolchain version cannot be read, nothing is reused or kept |
 /// | No product code changed, anywhere | `productState` hashes every file of the repository that is not on the test side. One changed byte in any of them and nothing is reused |
 /// | No shared test code changed | `supportState` hashes the test-side files that declare no tests (helpers, mocks, resources) |
 /// | The mutant is the same | Same stable key, and the same tokens in the declaration that encloses it |
@@ -119,8 +119,8 @@ public struct ReuseState: Sendable, Equatable {
 
     /// Reads every file under `root` (as the work copy would copy it) once.
     /// - Parameter ignoring: absolute paths left out (the reports this tool writes).
-    public static func scan(root: URL, ignoring: Set<String> = []) -> ReuseState {
-        let files = ((try? WorkCopy.listFiles(root: root)) ?? []).sorted()
+    public static func scan(root: URL, ignoring: Set<String> = [], interruptedBy stop: RunStop?) -> ReuseState {
+        let files = ((try? WorkCopy.listFiles(root: root, interruptedBy: stop)) ?? []).sorted()
         return scan(paths: files.filter { !ignoring.contains(root.appendingPathComponent($0).standardizedFileURL.path) }) {
             try? Data(contentsOf: root.appendingPathComponent($0))
         }
@@ -199,16 +199,12 @@ public struct ReuseState: Sendable, Equatable {
 }
 
 public enum Reuse {
-    /// Hash of everything about the tool and the way of building and testing that a verdict depends on.
-    static func environment(config: RunConfiguration, policy: ExecutionPolicy, xcodeVersion: String) -> String {
-        let x = config.xcode
-        let parts = [
-            "tool=\(ToolInfo.version)", "xcode=\(xcodeVersion)",
-            "container=\(x.container)", "scheme=\(x.scheme ?? "")", "destination=\(x.destination)", "testPlan=\(x.testPlan ?? "")",
-            "build=\(x.extraBuildArguments)", "test=\(x.extraTestArguments)", "only=\(x.onlyTesting)", "skip=\(x.skipTesting)",
-            "settings=\(x.buildSettings)", "cwd=\(x.workingDirectory ?? "")", "prepare=\(config.prepareCommand ?? "")",
-            policy.reuseSelectionPart,
-        ]
+    /// Hash of everything about the tool and the way of building and testing that a verdict depends on: the version
+    /// of the tool and of the toolchain (`BuildTestIdentity.toolchain`), and `BuildTestIdentity` (the runner, the
+    /// project or package, scheme, destination, test plan, filters, build and test arguments in their order, build
+    /// settings, prepare command and the way the tests are chosen).
+    static func environment(config: RunConfiguration, toolchain: String) -> String {
+        let parts = ["tool=\(ToolInfo.version)", "toolchain=\(toolchain)", "identity=" + BuildTestIdentity(config: config).text]
         return ReuseState.sha256(Data(parts.joined(separator: "\u{0}").utf8))
     }
 
@@ -234,7 +230,7 @@ public enum Reuse {
                               baselineTests: Set<String>?, confirmation: KillConfirmation) -> Decision {
         guard let store else { return Decision(refusal: "there are no results of an earlier run with --reuse in this work directory") }
         guard store.toolVersion == ToolInfo.version, store.environment == environment else {
-            return Decision(refusal: "the tool, Xcode or the options for building and testing differ from the earlier run")
+            return Decision(refusal: "the tool, the toolchain, the runner or the options for building and testing differ from the earlier run")
         }
         guard store.productState == state.productState else {
             return Decision(refusal: "files outside the tests changed since the earlier run (any such change can alter any result)")
@@ -305,8 +301,8 @@ public enum Reuse {
 
 /// The identifiers of the tests in a result bundle (`Suite/test()`), as `killedBy` names them.
 enum TestCaseList {
-    static func load(_ bundle: URL) -> Set<String>? {
-        guard let result = try? Subprocess.capture(["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle.path, "--compact"], timeout: 300),
+    static func load(_ bundle: URL, interruptedBy stop: RunStop?) -> Set<String>? {
+        guard let result = try? Subprocess.capture(["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle.path, "--compact"], timeout: 300, interruptedBy: stop),
               result.status == 0, let start = result.output.firstIndex(of: "{"),
               let json = try? JSONSerialization.jsonObject(with: Data(result.output[start...].utf8)) as? [String: Any] else { return nil }
         return parse(json)

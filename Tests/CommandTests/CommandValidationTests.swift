@@ -84,12 +84,35 @@ import Testing
         #expect(refusal(package + ["--destination", "id=A", "--workers", "1"])?.contains("smaller than the number") == true)
         #expect(refusal(package + ["--destination", "id=A", "--workers", "2"]) == nil)
         #expect(refusal(package + ["--runner", "swiftpm", "--destination", "id=A"])?.contains("runs the tests on this Mac") == true)
+        // With --runner swiftpm, only this Mac: not a simulator, not Mac Catalyst
+        #expect(refusal(["run", "--package", ".", "--runner", "swiftpm", "--destination", "platform=macOS"]) == nil)
+        #expect(refusal(["run", "--package", ".", "--runner", "swiftpm", "--destination", "platform=iOS Simulator,name=iPhone 16"])?
+            .contains("runs the tests on this Mac") == true)
+        #expect(refusal(["run", "--package", ".", "--runner", "swiftpm", "--destination", "platform=macOS,variant=Mac Catalyst"])?
+            .contains("runs the tests on this Mac") == true)
         #expect(refusal(["run", "--package", ".", "--runner", "swiftpm"]) == nil)
         #expect(refusal(["run", "--project", "A.xcodeproj", "--scheme", "S", "--runner", "swiftpm"])?
             .contains("--runner swiftpm needs --package") == true)
         #expect(refusal(package + ["--runner", "swiftpm", "--select-tests", "auto"])?.contains("does not support") == true)
         #expect(refusal(package + ["--no-killer-suites-first"])?.contains("needs --select-tests reach") == true)
         #expect(refusal(package + ["--select-tests", "reach", "--no-killer-suites-first"]) == nil)
+    }
+
+    /// A destination without `=` is macOS or a simulator's UDID (#448); anything else stops `run` and `init` before
+    /// they build, with the forms that work.
+    @Test func aDestinationWithoutEqualsSignsIsMacOSOrAUDID() {
+        let run = ["run", "--package", ".", "--scheme", "S"]
+        let initCommand = ["init", "--project", "A.xcodeproj", "--scheme", "S"]
+        for command in [run, initCommand] {
+            for given in ["macOS", "AAAAAAAA-0000-0000-0000-0000000000AB", "platform=macOS"] {
+                #expect(refusal(command + ["--destination", given]) == nil, "\(command[0]) \(given)")
+            }
+            for given in ["Phone A", "iOS"] {
+                #expect(refusal(command + ["--destination", given])?
+                    .contains("without `=`, only macOS and a simulator's UDID are understood") == true, "\(command[0]) \(given)")
+            }
+        }
+        #expect(refusal(run + ["--destination", "macOS", "--destination", "Phone A"])?.contains("--destination Phone A") == true)
     }
 
     /// Each further rule of `run`, given once so that it refuses and once so that it does not: with these tests in the

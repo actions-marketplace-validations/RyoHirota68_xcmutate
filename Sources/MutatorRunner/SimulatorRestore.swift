@@ -11,11 +11,21 @@ import Foundation
 /// What it cannot put back is checked instead (`fingerprint`): the keychain by access group, the pasteboard (unless
 /// everything on it came from the Mac's), the app's privacy permissions, pending notifications, the App Groups of
 /// other apps that are not the system's, and the number of records of Photos, Contacts and Calendar (without the
-/// items of subscribed calendars). When one of them differs from the snapshot, or putting back fails, the tests are
+/// items of subscribed calendars, and with a calendar of holidays that the system added after the snapshot). When one of them differs from the snapshot, or putting back fails, the tests are
 /// run without mutants as with `auto`. Not covered at all: state outside the simulator (a server, a file on
 /// the Mac, another device), and tests that do not give the same result from the same state. Those are the
 /// conditions of the mode, which is why it is not the default.
-final class SimulatorRestore: @unchecked Sendable {
+/// What the runs without mutants of `--confirm-kills restore` use of `SimulatorRestore` (tests give another).
+protocol DestinationRestoring: AnyObject, Sendable {
+    /// Puts the snapshot back; nil when it stands for a run without mutants, otherwise why not.
+    func putBack() -> String?
+    /// A run of all the tests without mutants passed right after a put-back that returned `calendarAddedReason`.
+    func adoptPendingCalendar()
+    /// Tests failed in that run.
+    func refusePendingCalendar()
+}
+
+final class SimulatorRestore: DestinationRestoring, @unchecked Sendable {
     let udid: String
     let bundleIdentifier: String
     let snapshot: URL
@@ -44,12 +54,12 @@ final class SimulatorRestore: @unchecked Sendable {
     /// The app's data container and App Group containers, looked up again every time (an install by xcodebuild can
     /// give the app a new container).
     private func containers() throws -> (data: URL, groups: [String: URL]) {
-        let data = try Subprocess.capture(["/usr/bin/xcrun", "simctl", "get_app_container", udid, bundleIdentifier, "data"], timeout: 60, ignoresInterrupt: true)
+        let data = try Subprocess.capture(["/usr/bin/xcrun", "simctl", "get_app_container", udid, bundleIdentifier, "data"], timeout: 60, interruptedBy: nil)
         guard data.status == 0, let path = data.output.split(whereSeparator: \.isNewline).last.map(String.init), path.hasPrefix("/") else {
             throw Failure("simctl get_app_container did not name the data container of \(bundleIdentifier)")
         }
         var groups: [String: URL] = [:]
-        if let listed = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "get_app_container", udid, bundleIdentifier, "groups"], timeout: 60, ignoresInterrupt: true),
+        if let listed = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "get_app_container", udid, bundleIdentifier, "groups"], timeout: 60, interruptedBy: nil),
            listed.status == 0 {
             for line in listed.output.split(whereSeparator: \.isNewline) {
                 let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
@@ -62,8 +72,8 @@ final class SimulatorRestore: @unchecked Sendable {
     /// Stops the app, and the simulator's preferences and keychain daemons (they hold what they read in memory and
     /// would write it back over the copy); launchd starts them again on demand.
     private func quiesce() throws {
-        _ = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "terminate", udid, bundleIdentifier], timeout: 60, ignoresInterrupt: true)
-        let list = try Subprocess.capture(["/bin/ps", "-axo", "pid=,ppid=,command="], timeout: 30, ignoresInterrupt: true)
+        _ = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "terminate", udid, bundleIdentifier], timeout: 60, interruptedBy: nil)
+        let list = try Subprocess.capture(["/bin/ps", "-axo", "pid=,ppid=,command="], timeout: 30, interruptedBy: nil)
         let rows = list.output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         guard let launchd = rows.first(where: { $0.contains("launchd_sim") && $0.contains("Devices/\(udid)/") })?.split(separator: " ").first.flatMap({ Int32($0) }) else {
             throw Failure("the launchd of simulator \(udid) was not found (is it booted?)")
@@ -125,7 +135,7 @@ final class SimulatorRestore: @unchecked Sendable {
     private func copyContents(of source: URL, into destination: URL) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        let outcome = try Subprocess.capture(["/bin/cp", "-c", "-R", source.path + "/.", destination.path + "/"], timeout: 600, ignoresInterrupt: true)
+        let outcome = try Subprocess.capture(["/bin/cp", "-c", "-R", source.path + "/.", destination.path + "/"], timeout: 600, interruptedBy: nil)
         guard outcome.status == 0 else { throw Failure("copying \(source.lastPathComponent) failed: \(outcome.output.prefix(200))") }
     }
 
@@ -190,7 +200,7 @@ final class SimulatorRestore: @unchecked Sendable {
                     try fm.removeItem(at: item)
                 }
                 for item in try fm.contentsOfDirectory(at: saved, includingPropertiesForKeys: nil) where item.lastPathComponent.hasPrefix("keychain-2") {
-                    _ = try Subprocess.capture(["/bin/cp", "-c", item.path, keychains.appendingPathComponent(item.lastPathComponent).path], timeout: 60, ignoresInterrupt: true)
+                    _ = try Subprocess.capture(["/bin/cp", "-c", item.path, keychains.appendingPathComponent(item.lastPathComponent).path], timeout: 60, interruptedBy: nil)
                 }
             }
             // The pasteboard's text is put back too (what the fingerprint compares), only when a test changed it:
@@ -207,11 +217,11 @@ final class SimulatorRestore: @unchecked Sendable {
                 let file = snapshot.appendingPathComponent("pasteboard.txt")
                 defer { try? FileManager.default.removeItem(at: file) }
                 try Data(text.utf8).write(to: file)
-                _ = try? Subprocess.capture(["/bin/sh", "-c", "/usr/bin/xcrun simctl pbcopy \"$0\" < \"$1\"", udid, file.path], timeout: 30, ignoresInterrupt: true)
+                _ = try? Subprocess.capture(["/bin/sh", "-c", "/usr/bin/xcrun simctl pbcopy \"$0\" < \"$1\"", udid, file.path], timeout: 30, interruptedBy: nil)
             }
             var now = try fingerprint(groups: Array(found.groups.keys))
             lock.lock()
-            let expected = reference
+            var expected = reference
             lock.unlock()
             // A reading that differs is read again before it counts (`settled`, `settles`): one that simctl did not
             // answer under load says nothing about what a test left. What a test wrote stays until something replaces
@@ -237,6 +247,12 @@ final class SimulatorRestore: @unchecked Sendable {
                     }
                 }
             }
+            // A calendar of holidays that the system added after the snapshot can become part of it: the system adds
+            // it whether the tests run or not, and a test that removes it later is still noticed. The baseline did not
+            // pass in that state, so the tests are run instead (the reason says why), and the value is taken into the
+            // snapshot only when a run of all of them passes (`adoptPendingCalendar`)
+            let calendarAdded = compareCalendar(expected: expected["Calendar"], now: now["Calendar"]) == .addedBySystem
+            if calendarAdded { expected["Calendar"] = now["Calendar"] }
             // A value that could not be read says nothing about the state, so it never counts as unchanged
             let differing = Set(expected.keys).union(now.keys).sorted().filter { key in
                 if key == "pasteboard" {
@@ -244,7 +260,8 @@ final class SimulatorRestore: @unchecked Sendable {
                 }
                 return expected[key] != now[key] || now[key] == Self.unreadable
             }
-            return differing.isEmpty ? nil : "what the copy does not cover differs from the snapshot: \(differing.joined(separator: ", "))"
+            if !differing.isEmpty { return "what the copy does not cover differs from the snapshot: \(differing.joined(separator: ", "))" }
+            return calendarAdded ? Self.calendarAddedReason : nil
         } catch {
             return "putting the copy back failed: \(error)"
         }
@@ -270,7 +287,7 @@ final class SimulatorRestore: @unchecked Sendable {
         if FileManager.default.fileExists(atPath: keychain.path) {
             let rows = try? Subprocess.capture(["/usr/bin/sqlite3", "-readonly", keychain.path,
                                                 "select agrp,count(*),max(mdat) from genp group by agrp union all select 'inet',count(*),max(mdat) from inet union all select 'keys',count(*),max(mdat) from keys"],
-                                               timeout: 30, ignoresInterrupt: true)
+                                               timeout: 30, interruptedBy: nil)
             print["keychain"] = hash(rows?.output ?? "unreadable")
         }
         print["pasteboard"] = readPasteboard().value
@@ -278,7 +295,7 @@ final class SimulatorRestore: @unchecked Sendable {
         if FileManager.default.fileExists(atPath: tcc.path) {
             let rows = try? Subprocess.capture(["/usr/bin/sqlite3", "-readonly", tcc.path,
                                                 "select service||'='||auth_value from access where client='\(bundleIdentifier.replacingOccurrences(of: "'", with: "''"))' order by service"],
-                                               timeout: 30, ignoresInterrupt: true)
+                                               timeout: 30, interruptedBy: nil)
             print["privacy permissions"] = hash(rows?.output ?? "unreadable")
         }
         // Pending and delivered notifications of this app (the folder holds the system's own files too)
@@ -289,13 +306,13 @@ final class SimulatorRestore: @unchecked Sendable {
         // change while the system indexes them, which says nothing about the tests)
         for (name, path, queries) in [("Photos", "Media/PhotoData/Photos.sqlite", ["select count(*) from ZASSET"]),
                                       ("Contacts", "Library/AddressBook/AddressBook.sqlitedb", ["select count(*) from ABPerson"]),
-                                      ("Calendar", "Library/Calendar/Calendar.sqlitedb", [Self.calendarQuery, "select count(*) from CalendarItem"])] {
+                                      ("Calendar", "Library/Calendar/Calendar.sqlitedb", [Self.calendarQuery, Self.calendarQueryWithoutExternalID, "select count(*) from CalendarItem"])] {
             let file = device.appendingPathComponent(path)
             guard FileManager.default.fileExists(atPath: file.path) else { continue }
             // The first query that the database answers; the later ones are for a schema without what it needs
             var value = Self.unreadable
             for query in queries {
-                guard let rows = try? Subprocess.capture(["/usr/bin/sqlite3", "-readonly", file.path, query], timeout: 30, ignoresInterrupt: true),
+                guard let rows = try? Subprocess.capture(["/usr/bin/sqlite3", "-readonly", file.path, query], timeout: 30, interruptedBy: nil),
                       rows.status == 0 else { continue }
                 value = rows.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 break
@@ -308,8 +325,8 @@ final class SimulatorRestore: @unchecked Sendable {
     /// The pasteboard now: its value in the fingerprint, its text (nil when `simctl pbpaste` did not answer), and
     /// whether `simctl pbinfo` answered too.
     private func readPasteboard() -> (value: String, text: String?, info: String?, complete: Bool) {
-        let read = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "pbpaste", udid], timeout: 30, ignoresInterrupt: true)
-        let listed = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "pbinfo", udid], timeout: 30, ignoresInterrupt: true)
+        let read = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "pbpaste", udid], timeout: 30, interruptedBy: nil)
+        let listed = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "pbinfo", udid], timeout: 30, interruptedBy: nil)
         let text = read?.status == 0 ? read?.output : nil
         let info = listed?.status == 0 ? listed?.output : nil
         let value = Self.pasteboardValue(info: info, text: text)
@@ -326,6 +343,85 @@ final class SimulatorRestore: @unchecked Sendable {
     }
     private var pasteboardNotes: [String] = []
     static let maxPasteboardNotes = 3
+
+    /// The Calendar's values when they differed from the snapshot, each once, at most `maxPasteboardNotes`: the
+    /// warning `restoreFellBack` adds them after its reasons, as for the pasteboard.
+    var differingCalendars: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calendarNotes
+    }
+    private var calendarNotes: [String] = []
+
+    private func noteDifferingCalendar(_ description: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if calendarNotes.count < Self.maxPasteboardNotes, !calendarNotes.contains(description) { calendarNotes.append(description) }
+    }
+
+    /// The Calendar's value with a calendar of holidays that the system added, until a run of all the tests without
+    /// mutants passes in that state.
+    private var pendingCalendar: String?
+
+    private func setPendingCalendar(_ value: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingCalendar = value
+    }
+
+    /// How the Calendar's value after a put-back compares with the snapshot's.
+    enum CalendarComparison: Equatable { case same, addedBySystem, differs }
+
+    /// Compares the Calendar's value `now` with the snapshot's (`expected`) and keeps what follows from it: a
+    /// calendar of holidays that the system added waits for a run of all the tests (`pendingCalendar`), unless such a
+    /// run failed before in this run (`refusePendingCalendar`); any other difference is noted for the warning.
+    func compareCalendar(expected: String?, now: String?) -> CalendarComparison {
+        guard expected != now else { return .same }
+        if let now, !calendarRefused(), Self.calendarFromTheSystem(expected: expected, now: now) {
+            setPendingCalendar(now)
+            return .addedBySystem
+        }
+        noteDifferingCalendar(Self.describeCalendar(expected: expected, now: now))
+        return .differs
+    }
+
+    /// The Calendar's value in the snapshot.
+    var snapshotCalendar: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return reference["Calendar"]
+    }
+
+    /// Tests failed in the run right after a `putBack` that returned `calendarAddedReason`: the calendar of holidays
+    /// is not taken into the snapshot for the rest of the run, and a Calendar that differs counts as any difference.
+    func refusePendingCalendar() {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingCalendar = nil
+        refusedCalendar = true
+    }
+    private var refusedCalendar = false
+
+    private func calendarRefused() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return refusedCalendar
+    }
+
+    /// After a run of all the tests without mutants passed directly after a `putBack` that returned
+    /// `calendarAddedReason` (not a later attempt, which starts from what the run before it left): the calendar of
+    /// holidays becomes part of the snapshot.
+    func adoptPendingCalendar() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let pendingCalendar { reference["Calendar"] = pendingCalendar }
+        pendingCalendar = nil
+    }
+
+    /// The Calendar's values that differed, for the end of the warning: empty when none did.
+    static func calendarNote(_ descriptions: [String]) -> String {
+        descriptions.isEmpty ? "" : ". The Calendar when it differed: \(descriptions.joined(separator: "; "))"
+    }
 
     /// The pasteboards that differed, for the end of the warning: empty when none did.
     static func pasteboardNote(_ descriptions: [String]) -> String {
@@ -498,17 +594,56 @@ final class SimulatorRestore: @unchecked Sendable {
     static let plainTextTypes: Set<String> = ["public.utf8-plain-text", "public.utf16-plain-text", "public.plain-text",
                                               "com.apple.traditional-mac-plain-text"]
 
-    /// Calendar's records that a test can change. The items of subscribed calendars (EventKit's `.subscribed`
-    /// source, store type 4) are left out: apps cannot write to them, and the system adds such a calendar of
-    /// holidays to a new simulator a few minutes after its first boot and refreshes it later. The subscribed
-    /// calendars themselves are still counted (the calendar of holidays among them), so that one an app removes,
-    /// with its items, is noticed. A snapshot taken before the system added the calendar of holidays therefore
-    /// differs from every later state, and the tests are run instead of putting the copy back.
+    /// Calendar's records that a test can change, as three numbers: the items, the calendars of holidays, and the
+    /// other subscribed calendars. The items of subscribed calendars (EventKit's `.subscribed` source, store type 4)
+    /// are left out: apps cannot write to them, and the system adds such a calendar of holidays (external id
+    /// `__HolidayCalendar__`) to a new simulator after its first boot and refreshes it later. The subscribed calendars
+    /// themselves are still counted, so that one an app adds or removes, with its items, is noticed. The calendar of
+    /// holidays comes a few minutes after the first boot, and on a loaded Mac more than ten minutes after it: when it is added after the snapshot, `calendarFromTheSystem` tells it apart.
     static let calendarQuery = """
+        select (select count(*) from CalendarItem where calendar_id not in \
+        (select Calendar.ROWID from Calendar join Store on Store.ROWID = Calendar.store_id where Store.type = 4)) \
+        || ' ' || (select count(*) from Calendar join Store on Store.ROWID = Calendar.store_id \
+        where Store.type = 4 and Calendar.external_id = '\(holidayCalendar)') \
+        || ' ' || (select count(*) from Calendar join Store on Store.ROWID = Calendar.store_id \
+        where Store.type = 4 and coalesce(Calendar.external_id, '') != '\(holidayCalendar)')
+        """
+    static let holidayCalendar = "__HolidayCalendar__"
+
+    /// The query before `calendarQuery` read the external id: the items outside subscribed calendars and the number
+    /// of subscribed calendars, for a schema without that column. Its values never count as the system's.
+    static let calendarQueryWithoutExternalID = """
         select (select count(*) from CalendarItem where calendar_id not in \
         (select Calendar.ROWID from Calendar join Store on Store.ROWID = Calendar.store_id where Store.type = 4)) \
         || ' ' || (select count(*) from Calendar join Store on Store.ROWID = Calendar.store_id where Store.type = 4)
         """
+
+    /// The reason of a fallback after the system added a calendar of holidays (`putBack`): all the tests are run then.
+    static let calendarAddedReason = "the system added a calendar of holidays after the snapshot, and all the tests were run in that state"
+
+    /// Whether the Calendar's value `now` differs from `expected` only by calendars of holidays that the system added
+    /// (both values from `calendarQuery`): the same items, the same other subscribed calendars, and more calendars of
+    /// holidays. Apps cannot set that external id. A snapshot without the value (the system had not made the
+    /// database yet) stands for nothing in it. Any other value, one from the queries for an older schema among them,
+    /// is not.
+    static func calendarFromTheSystem(expected: String?, now: String?) -> Bool {
+        func numbers(_ value: String?) -> [Int]? {
+            let fields = value?.split(separator: " ") ?? []
+            let parts = fields.compactMap { Int($0) }
+            return fields.count == 3 && parts.count == 3 ? parts : nil
+        }
+        guard let before = numbers(expected ?? "0 0 0"), let after = numbers(now) else { return false }
+        return before[0] == after[0] && before[2] == after[2] && after[1] > before[1]
+    }
+
+    /// The Calendar's two values, for the reason of a fallback.
+    static func describeCalendar(expected: String?, now: String?) -> String {
+        let names = ["items", "calendars of holidays", "other subscribed calendars"]
+        let before = expected?.split(separator: " ").map(String.init) ?? []
+        let after = now?.split(separator: " ").map(String.init) ?? []
+        guard before.count == 3, after.count == 3 else { return "\(expected ?? "none") in the snapshot, \(now ?? "none") now" }
+        return (0..<3).map { "\(names[$0]) \(before[$0]) → \(after[$0])" }.joined(separator: ", ")
+    }
 
     /// The App Groups of the apps that come with the simulator's runtime (`ApplicationType` System in
     /// `simctl listapps`) and of no other app, such as those of Shortcuts (`group.is.workflow.*`) and the TV app
@@ -524,7 +659,7 @@ final class SimulatorRestore: @unchecked Sendable {
         lock.unlock()
         if let known { return known }
         var found: Set<String> = []
-        if let listed = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "listapps", udid], timeout: 60, ignoresInterrupt: true), listed.status == 0 {
+        if let listed = try? Subprocess.capture(["/usr/bin/xcrun", "simctl", "listapps", udid], timeout: 60, interruptedBy: nil), listed.status == 0 {
             found = Self.groupsOnlyOfSystemApps(listapps: listed.output)
         }
         lock.lock()
