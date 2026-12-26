@@ -93,6 +93,25 @@ xcmutate agent-guide --install-for codex --user    # ~/.agents/skills/mutation-t
 
 `--install` alone writes only into the project, never into your home directory. The places are those that the agents' own documentation names: for Claude Code [code.claude.com/docs/en/skills](https://code.claude.com/docs/en/skills), for Codex [learn.chatgpt.com/docs/build-skills](https://learn.chatgpt.com/docs/build-skills) ("Where Codex loads local skills": `$REPO_ROOT/.agents/skills` and `$HOME/.agents/skills`; a `SKILL.md` must include `name` and `description`, which the skill has). xcmutate itself must be on the `PATH` ([install.md](install.md)).
 
+### Set up once, then review pull requests
+
+The setup is a request of its own, made once per repository:
+
+```
+Run "xcmutate agent-guide --task setup" and follow it to set up xcmutate for
+this repository. Tell me what init will do before you run it.
+```
+
+With the skill installed, "Set up xcmutate for this repository" is enough. The agent looks at the config file that is there and at the base of the pull requests, previews the run with `xcmutate plan` (which builds nothing), and asks only what it cannot settle, such as the scheme of the app or the simulator to use. With your agreement it runs `xcmutate init` once, which builds the project, tries a sample of mutants and writes `xcmutate.yml`. Then it checks the profile `pr` with `xcmutate plan --profile pr --format json`: that the base is the branch your pull requests go into (with `--since <base>` when it is not the default branch, or when git knows no default branch), and that the files it selects are the production files of the diff. It ends with the command of the run, where each option comes from, and what is left to decide. A file that already has run options is not tried or rewritten again: `init` stops at once, and the agent checks that profile and proposes changes as a diff. It writes nothing into the file without your agreement, never an option that makes verdicts weaker, and never a setting of one machine (a simulator's UDID, `--workers`) into the shared profile. A review or an explanation of a report does not set up the project.
+
+After that, for each pull request:
+
+```
+Are this PR's tests sufficient?
+```
+
+The agent takes the `review` task: it runs the profile `pr` with the pull request's base and reports the gaps without editing a file.
+
 ## 3. The `agent` report
 
 ```bash
@@ -113,7 +132,7 @@ stdout carries only the JSON, without indentation. Progress and the text summary
 | `obligations` | For each operator that occurs: what a test must tell apart to detect such a mutant. For `boundary`: the result changes only when both sides are exactly equal, so the boundary value itself must be an input |
 | `fixes` | What to do for each kind of gap, for the kinds that the report holds (empty when every mutant was detected). `fixes.narrowedOnly` is present when a gap has `narrowedOnly: true`: that mutant passed the tests that reach it and was not run against the other tests (`--no-recheck-survivors`), so a test that already exists may detect it; run without the option before writing a test for it. `fixes.notInfected` and `fixes.infected` are present when a gap has that `infection`. `fixes.macroTarget` is present when a scope has `macroTarget`: its code is a macro implementation, which only macro-expansion tests run ([reports.md](reports.md#files-of-macro-targets)) |
 | `score`, `reachedScore`, `counts` | Ratios (0.75), and counts per result kind |
-| `complete`, `incompleteReasons` | `complete` is true when every mutant of the selection has a verdict. When it is false, `incompleteReasons` says why: `interrupted` (Ctrl-C), `timeLimit` (`--time-limit`), `gateDecided` (`--stop-when-gate-decided`), `sampled` (`--max-mutants`), `shard` (`--shard`), `unevaluated` (RunnerError, NotActivated), `collateral` (mutants removed with a declaration that did not compile instrumented), `skippedFiles` (files that could not be mutated) `unknownKeys` (keys of `--only` that name no mutant), and with `--retry-unresolved` `retryNoVerdict` (no earlier gap got a verdict) or `retryEarlierIncomplete` (the earlier run did not examine everything). A report without gaps is then not a clean run |
+| `complete`, `incompleteReasons` | `complete` is true when every mutant of the selection has a verdict. When it is false, `incompleteReasons` says why: `interrupted` (Ctrl-C), `timeLimit` (`--time-limit`), `gateDecided` (`--stop-when-gate-decided`), `sampled` (`--max-mutants`), `shard` (`--shard`), `unevaluated` (RunnerError, NotActivated), `collateral` (mutants removed with a declaration that did not compile instrumented), `skippedFiles` (files that could not be mutated) `unknownKeys` (keys of `--only` that name no mutant), `checkNotRepeated` (`--resume` continued a run whose check for state left by earlier runs on some destinations cannot be repeated), and with `--retry-unresolved` `retryNoVerdict` (no earlier gap got a verdict) or `retryEarlierIncomplete` (the earlier run did not examine everything). A report without gaps is then not a clean run |
 | `sampling`, `shard` | With `--max-mutants`, when it left mutants out: `limit`, `candidates`, `omittedCount` and `scoreInterval` (`low`, `high`: the 95 % interval of the score of the whole selection). With `--shard k/n`: `index`, `count` and `candidates` (the mutants of the whole selection). A report of `merge` has no `shard` |
 | `testSelection`, `acceptance`, `warnings`, `interrupted`, `pendingCount` | What the result is valid for, and anything that makes it less trustworthy |
 

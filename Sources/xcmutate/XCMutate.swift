@@ -26,10 +26,8 @@ struct XCMutate: ParsableCommand {
     /// the options themselves (found while parsing and in `validate`) is still followed by the usage.
     static func main() {
         var command: ParsableCommand
-        let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.first == "plan" { planCommandLine = Array(arguments.dropFirst()) }
         do {
-            command = try parseAsRoot(try withProfile(rewrittenArguments(arguments)))
+            command = try parse(Array(CommandLine.arguments.dropFirst()))
         } catch {
             exit(withError: error)
         }
@@ -44,43 +42,7 @@ struct XCMutate: ParsableCommand {
     }
 }
 
-/// The run options that came from the config file (`RunProfile`), for the record of the run.
-nonisolated(unsafe) var profileExpansion = RunProfile.Expansion()
-
 extension XCMutate {
-    /// `run` and `plan`: the run options of the config file (its `run` object and the profile named by `--profile`) put
-    /// in front of the command line's, which therefore win. Other commands are left as they are.
-    static func withProfile(_ arguments: [String]) throws -> [String] {
-        // The help is shown whatever the config file holds
-        guard let command = arguments.first, command == "run" || command == "plan", !arguments.contains("--help"), !arguments.contains("-h") else { return arguments }
-        func value(of option: String) -> String? {
-            for (index, argument) in arguments.enumerated() {
-                if argument == "--" { break }
-                if argument == option, index + 1 < arguments.count { return arguments[index + 1] }
-                if argument.hasPrefix(option + "=") { return String(argument.dropFirst(option.count + 1)) }
-            }
-            return nil
-        }
-        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        let root: URL
-        if let given = value(of: "--root") {
-            root = URL(fileURLWithPath: given, relativeTo: cwd).standardizedFileURL
-        } else if let top = try? GitDiff.git(["rev-parse", "--show-toplevel"]).trimmingCharacters(in: .whitespacesAndNewlines), !top.isEmpty {
-            root = URL(fileURLWithPath: top)
-        } else {
-            root = cwd
-        }
-        let config = try configFile(given: value(of: "--config"), root: root, cwd: cwd)
-        do {
-            profileExpansion = try RunProfile.expand(configAt: config, profile: value(of: "--profile"), given: arguments)
-            // The GitHub Action passes no destination with a profile: platform=macOS when the file has none either
-            profileExpansion = RunProfile.withActionDefaultDestination(profileExpansion, given: arguments, environment: ProcessInfo.processInfo.environment)
-        } catch let failure as RunProfile.Failure {
-            throw ValidationError(failure.description)
-        }
-        return [command] + profileExpansion.arguments + arguments.dropFirst()
-    }
-
     /// `--shared-process auto` and `--shared-process=auto` become `--shared-process-auto`, and `--shared-process off`
     /// and `--shared-process=off` become `--shared-process-off`: a flag cannot take a value, and `--shared-process`
     /// alone keeps its meaning.
@@ -667,6 +629,9 @@ enum GitDiff {
         var lines: [String: [ClosedRange<Int>]] = [:]
         /// Files that count as changed in every line for a reason other than being new, with the reason.
         var wholeFiles: [String: String] = [:]
+        /// `<ref>` and HEAD have no common commit in the clone (a shallow clone, or unrelated histories): the diff is
+        /// against `<ref>` itself, so it also holds what changed on `<ref>` after the branch left it.
+        var noMergeBase = false
     }
 
     /// Options that make the output of git the same whatever the user's configuration: `diff.mnemonicPrefix`,
@@ -691,13 +656,15 @@ enum GitDiff {
         guard (try? git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], cwd: top)) != nil else {
             throw ValidationError("--since \(ref): git knows no commit of that name in \(top) (a branch that was not fetched, or a typing error; `git branch -a` lists the branches).")
         }
-        let base = (try? git(["merge-base", ref, "HEAD"], cwd: top).trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? ref
+        let mergeBase = (try? git(["merge-base", ref, "HEAD"], cwd: top).trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        let base = mergeBase ?? ref
         // --text: a file that `.gitattributes` marks `-diff` (binary) is compared as text all the same.
         // --inter-hunk-context=0: `diff.interHunkContext` would otherwise join nearby hunks into one that holds the
         // unchanged lines between them, and those lines would count as changed
         let diff = try git(stableOutput + ["diff", "--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-relative",
                                            "--src-prefix=a/", "--dst-prefix=b/", base, "--", "*.swift"], cwd: top)
         var result = Changes()
+        result.noMergeBase = mergeBase == nil
         func absolute(_ path: String) -> String {
             URL(fileURLWithPath: top).appendingPathComponent(path).standardizedFileURL.resolvingSymlinksInPath().path
         }
@@ -993,6 +960,9 @@ struct OtherOptions: ParsableArguments {
 }
 
 struct Run: ParsableCommand {
+    /// What this invocation was given, with the config file's run options (`XCMutate.parse`).
+    @InvocationContext var invocation: Invocation
+
     /// Days without use after which `run` removes a default work directory.
     static let defaultCleanUnusedAfter = 14
 
@@ -1032,11 +1002,8 @@ struct Run: ParsableCommand {
     var project: String? { projectOptions.project }
     var workspace: String? { projectOptions.workspace }
     var scheme: String? { projectOptions.scheme }
-    /// With `--runner swiftpm` the tests run on this Mac: platform=macOS when no destination is given.
-    var destination: [String] {
-        projectOptions.destination.isEmpty && projectOptions.runner == .swiftpm
-            ? ["platform=macOS"] : projectOptions.destination.map { SimulatorCheck.expandingShorthand($0) ?? $0 }
-    }
+    /// The destinations as the run uses them (`ProjectOptions.effectiveDestinations`).
+    var destination: [String] { projectOptions.effectiveDestinations }
     var runner: TestRunner { projectOptions.runner }
     var onlyTesting: [String] { projectOptions.onlyTesting }
     var skipTesting: [String] { projectOptions.skipTesting }
@@ -1139,6 +1106,13 @@ struct Run: ParsableCommand {
     var maxBisectBuilds: Int { other.maxBisectBuilds }
     var keepResults: Bool { other.keepResults }
     var noCaffeinate: Bool { other.noCaffeinate }
+
+    /// Why a run stops when its config file asks for a base (`since: null`) and the command line names neither
+    /// `--since` nor what else chooses the mutants (files, `--only`, `--retry-unresolved`); nil when it may go on.
+    static func missingBase(since: String?, files: [String], only: [String], retryUnresolved: String?, expansion: RunProfile.Expansion) -> String? {
+        guard since == nil, files.isEmpty, only.isEmpty, retryUnresolved == nil else { return nil }
+        return RunProfile.requiredBaseMessage(expansion, command: "run")
+    }
 
     func validate() throws {
         if [project, workspace, package].compactMap({ $0 }).count != 1 {
@@ -1275,31 +1249,30 @@ struct Run: ParsableCommand {
                 }
             }
         }
-        // The progress file is written from the start: a run that stops early ends it with its exit code too
+        // The progress of this command alone (#479). Its file is written from the start: a run that stops early, or
+        // while the reports are written, ends it with its exit code too
+        let recorder = ProgressRecorder()
         if let progressFile = reports.progressFile {
             let url = URL(fileURLWithPath: progressFile, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
             do {
-                try RunProgress.open(url, append: resume)
+                try recorder.open(url, append: resume)
             } catch {
                 throw ValidationError("--progress-file: cannot write \(url.path): \(error.localizedDescription)")
             }
         }
-        do {
-            try runAndReport()
-            RunProgress.finish(exitCode: 0)
-        } catch let exit as ExitCode {
-            RunProgress.finish(exitCode: exit.rawValue)
-            throw exit
-        } catch let error as ValidationError {
-            RunProgress.finish(exitCode: 64, message: error.message)
-            throw error
-        } catch {
-            RunProgress.finish(exitCode: 1, message: "\(error)")
-            throw error
+        try recorder.recording(exit: Self.progressExit) { try runAndReport(progress: recorder) }
+    }
+
+    /// The exit code and message of `runEnd` for what the command threw.
+    static func progressExit(_ error: Error) -> (code: Int32, message: String?) {
+        switch error {
+        case let exit as ExitCode: (exit.rawValue, nil)
+        case let error as ValidationError: (64, error.message)
+        default: (1, "\(error)")
         }
     }
 
-    func runAndReport() throws {
+    func runAndReport(progress recorder: ProgressRecorder) throws {
         // The stop of the one run that this command starts: the signal handler, the session and what follows the run
         // read it (#383)
         let stop = RunStop()
@@ -1321,8 +1294,8 @@ struct Run: ParsableCommand {
 
         let configURL = try configFile(given: config, root: rootURL, cwd: cwd)
         let mutatorConfig = try loadConfig(configURL)
-        var initialWarnings = (mutatorConfig.loadWarnings + profileExpansion.warnings).map { RunWarning(kind: "config", message: $0) }
-        if let summary = RunProfile.summary(of: profileExpansion) {
+        var initialWarnings = (mutatorConfig.loadWarnings + invocation.expansion.warnings).map { RunWarning(kind: "config", message: $0) }
+        if let summary = RunProfile.summary(of: invocation.expansion) {
             FileHandle.standardError.write(Data("\(ToolInfo.name): \(summary)\n".utf8))
         }
         var excluded = RunReport.Excluded()
@@ -1450,15 +1423,15 @@ struct Run: ParsableCommand {
                 for note in choice.notes { FileHandle.standardError.write(Data("\(ToolInfo.name): note: \(note)\n".utf8)) }
             } catch let error as WorkDirectoryInfo.AllInUse {
                 FileHandle.standardError.write(Data("\(ToolInfo.name): stopped: [work-dir] \(error)\n".utf8))
-                RunProgress.exitReason = "stopped: [work-dir] \(error)"
+                recorder.exitReason = "stopped: [work-dir] \(error)"
                 throw ExitCode(ExitCodes.infrastructure)
             } catch let error as WorkDirectoryInfo.NothingToResume {
                 FileHandle.standardError.write(Data("\(ToolInfo.name): stopped: [resume] \(error)\n".utf8))
-                RunProgress.exitReason = "stopped: [resume] \(error)"
+                recorder.exitReason = "stopped: [resume] \(error)"
                 throw ExitCode(ExitCodes.infrastructure)
             } catch let error as WorkDirectoryInfo.ResumeTargetInUse {
                 FileHandle.standardError.write(Data("\(ToolInfo.name): stopped: [resume] \(error)\n".utf8))
-                RunProgress.exitReason = "stopped: [resume] \(error)"
+                recorder.exitReason = "stopped: [resume] \(error)"
                 throw ExitCode(ExitCodes.infrastructure)
             }
         }
@@ -1522,7 +1495,7 @@ struct Run: ParsableCommand {
             generatorOptions: try Self.usage { try mutatorConfig.generatorOptions(extraArid: arid, extraDisabled: disableOperator, maxSwitches: maxSwitchesPerExpression, extraEnabled: enableOperator) })
 
         // Branches of `#if os(…)` that are not compiled for the destination hold no code that a test of this run can reach
-        config.generatorOptions.targetPlatform = SimulatorCheck.platform(forDestination: destination[0], interruptedBy: nil)
+        config.generatorOptions.targetPlatform = projectOptions.conditionalCompilationPlatform().platform
         OperatorDeclarationSources.apply(to: &config.generatorOptions, root: rootURL,
                                          extraFiles: targetFiles.map { rootURL.appendingPathComponent($0).path })
         config.apply(executionPolicy(cwd: cwd))
@@ -1536,7 +1509,7 @@ struct Run: ParsableCommand {
         config.progressFile = reports.progressFile.map { URL(fileURLWithPath: $0, relativeTo: cwd).standardizedFileURL }
         config.resume = resume
         config.giveUpUnfinished = workChoice?.ownUnfinishedElsewhere ?? []
-        config.settings = RunProfile.settings(of: profileExpansion)
+        config.settings = RunProfile.settings(of: invocation.expansion)
         config.reproduction = reproduction(cwd: cwd, rootURL: rootURL)
         config.narrowGate = !speed.noNarrowGate
         config.stopAtFirstFailure = !speed.noStopAtFirstFailure
@@ -1567,7 +1540,7 @@ struct Run: ParsableCommand {
         if !noCaffeinate { SleepPrevention.start() }
         let runReport: RunReport
         do {
-            let session = RunSession(config: config, stop: stop)
+            let session = RunSession(config: config, stop: stop, progress: recorder)
             session.heldLock = workChoice?.lock
             runReport = try session.run()
         } catch RunError.interrupted {
@@ -1575,15 +1548,15 @@ struct Run: ParsableCommand {
                 // Nothing to report: the time was up during the build or the baseline
                 let message = "the time limit (--time-limit \(timeLimit ?? "")) was reached before the first mutant was run; there is no report. The limit has to leave room for the build and the two runs of the tests without mutants."
                 FileHandle.standardError.write(Data("\(ToolInfo.name): \(message)\n".utf8))
-                RunProgress.exitReason = message
+                recorder.exitReason = message
                 throw ExitCode(ExitCodes.infrastructure)
             }
             FileHandle.standardError.write(Data("\(ToolInfo.name): \(RunError.interrupted)\n".utf8))
-            RunProgress.exitReason = "\(RunError.interrupted)"
+            recorder.exitReason = "\(RunError.interrupted)"
             throw ExitCode(ExitCodes.interrupted)
         } catch let error as RunError {
             FileHandle.standardError.write(Data("\(ToolInfo.name): stopped: \(error)\n".utf8))
-            RunProgress.exitReason = "stopped: \(error)"
+            recorder.exitReason = "stopped: \(error)"
             throw ExitCode(error.isBaselineFailure ? ExitCodes.baselineFailed : ExitCodes.infrastructure)
         }
 
@@ -1599,7 +1572,7 @@ struct Run: ParsableCommand {
                                               excluded: retryExcluded[gap.file], skipped: runReport.skippedFiles[gap.file], operators: operators)
             }
         }
-        try Self.finish(finalReport, outputs: outputs, gate: gate, earlierCommit: earlierCommit, rootURL: rootURL,
+        try Self.finish(finalReport, outputs: outputs, gate: gate, earlierCommit: earlierCommit, rootURL: rootURL, progress: recorder,
                         history: historyURL,
                         historyTargets: Self.rootWithinRepository(rootURL) + namedPaths + (packageDirectory.map { ["--package " + $0] } ?? [])
                             + ((mutatorConfig.exclude ?? []) + exclude).map { "--exclude " + $0 }
@@ -1637,7 +1610,7 @@ extension Run {
             options(nil, "--enable-operator", enableOperator), options(nil, "--disable-operator", disableOperator),
             options(nil, "--arid", arid), option(nil, "--max-switches-per-expression", maxSwitchesPerExpression.map(String.init)),
         ]
-        let sources = RunProfile.settings(of: profileExpansion)?.fromFile.mapValues(\.source) ?? [:]
+        let sources = RunProfile.settings(of: invocation.expansion)?.fromFile.mapValues(\.source) ?? [:]
         let top = Paths.canonical(rootURL), here = Paths.canonical(cwd)
         let directory: String? = here == top ? "" : here.hasPrefix(top + "/") ? String(here.dropFirst(top.count + 1)) : nil
         return .make(project: project.compactMap { $0 }, mutant: mutant.compactMap { $0 }, sources: sources, directory: directory)
@@ -1684,8 +1657,10 @@ extension Run {
         return ["root " + (relative.isEmpty ? "." : relative)]
     }
 
+    /// - Parameter recorder: The command's progress, which `runEnd` explains the exit code with; nil for a command
+    ///   without a progress file (`merge`).
     static func finish(_ runReport: RunReport, outputs: [(format: String, path: URL?)], gate: Gate, earlierCommit: String?, rootURL: URL,
-                       history: URL? = nil, historyTargets: [String]? = nil) throws {
+                       progress recorder: ProgressRecorder? = nil, history: URL? = nil, historyTargets: [String]? = nil) throws {
         var gate = gate
         var runReport = runReport
         // --history: the change since the last comparable run goes into the reports; this run's line is appended
@@ -1771,7 +1746,7 @@ extension Run {
 
         // Exit code (the decisions are in MutatorRunner, where unit tests reach them)
         if runReport.endsAsInterrupted {
-            RunProgress.exitReason = "the run was interrupted; the reports cover the mutants that finished"
+            recorder?.exitReason = "the run was interrupted; the reports cover the mutants that finished"
             throw ExitCode(ExitCodes.interrupted)
         }
         // Files with undetected mutants that the earlier report did not examine. Two cases that must not be mixed up:
@@ -1809,7 +1784,7 @@ extension Run {
             FileHandle.standardError.write(Data("\(ToolInfo.name): \(gate.isRequested ? "gate failed: " : "")\(failure.message)\n".utf8))
         }
         if let exit = Gate.exit(of: failures) {
-            RunProgress.exitReason = exit.reason
+            recorder?.exitReason = exit.reason
             throw ExitCode(exit.code)
         }
     }
@@ -1907,7 +1882,10 @@ enum WorkCopyFiles {
     /// Selects the Swift files tracked by git (plus untracked ones that are not ignored) using the default rules and the config's `exclude` (`FileSelector`).
     static func select(root: URL, patterns: [String]) throws -> FileSelector.Selection {
         let listing = try GitDiff.git(["-C", root.path, "ls-files", "-z", "-co", "--exclude-standard", "--", "*.swift"])
-        let paths = listing.split(separator: "\0").map(String.init)
+        // A path in a merge with a conflict is listed once per stage (up to three times): each is taken once, or its
+        // mutants would be made once per listing (#511)
+        var seen: Set<String> = []
+        let paths = listing.split(separator: "\0").map(String.init).filter { seen.insert($0).inserted }
         return FileSelector.select(paths: paths, patterns: patterns) { path in
             try? String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
         }
@@ -2296,5 +2274,47 @@ enum OperatorDeclarationSources {
         return Set(files.indices.filter { index in
             importing.contains(index) || FileSelector.conventionalTestDirectory(of: relative[index]).map(directories.contains) == true
         })
+    }
+}
+
+extension ProjectOptions {
+    /// The destinations as the run uses them, for `plan` and `run` alike: a shorthand (`macOS`, a simulator's UDID)
+    /// expanded, and `platform=macOS` for `--runner swiftpm` without a destination. A value without `=` that is not a
+    /// shorthand stays as it is; the run refuses it.
+    var effectiveDestinations: [String] { effectiveDestinations(runner: runner) }
+
+    /// The same with `runner` in place of `--runner`: the one that `plan` chose and adds to the command it offers.
+    func effectiveDestinations(runner: TestRunner) -> [String] {
+        destination.isEmpty && runner == .swiftpm
+            ? ["platform=macOS"] : destination.map { SimulatorCheck.expandingShorthand($0) ?? $0 }
+    }
+
+    /// The platform that `#if` is evaluated for: the one of the first effective destination (the build's).
+    enum ConditionalPlatform: Equatable {
+        case known(TargetPlatform)
+        /// No destination yet: every branch is counted.
+        case noDestination
+        /// The destination's platform cannot be told without more than a read of the simulator list (an id that is
+        /// not a simulator here, a value that names no platform): every branch is counted, by the run too.
+        /// `simulatorsRead` is false when the list of simulators was needed for an id and could not be read.
+        case unknown(destination: String, simulatorsRead: Bool)
+
+        var platform: TargetPlatform? {
+            if case .known(let platform) = self { return platform }
+            return nil
+        }
+    }
+
+    /// `simctlJSON` is the output of `xcrun simctl list devices -j`, read only for a destination by id: nothing is
+    /// booted, built or prepared to decide this.
+    func conditionalCompilationPlatform(runner: TestRunner? = nil, simctlJSON: () -> Data? = SimulatorCheck.deviceListJSON) -> ConditionalPlatform {
+        guard let destination = effectiveDestinations(runner: runner ?? self.runner).first else { return .noDestination }
+        var simulatorsRead = true
+        let platform = SimulatorCheck.platform(forDestination: destination) {
+            let data = simctlJSON()
+            simulatorsRead = data != nil
+            return data
+        }
+        return platform.map { .known($0) } ?? .unknown(destination: destination, simulatorsRead: simulatorsRead)
     }
 }

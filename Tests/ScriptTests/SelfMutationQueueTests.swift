@@ -127,11 +127,20 @@ import Testing
     @Test func workersThatClaimAtOnceRunEveryPartOnce() throws {
         try withTemporaryDirectory { directory in
             let queue = directory.appendingPathComponent("queue")
-            let environment = Self.environment(directory, slots: 6, seconds: 0.5)
+            // The parts run until every worker holds one (#507): on a loaded Mac, the first workers could otherwise run
+            // every part before the others start
+            let hold = directory.appendingPathComponent("hold")
+            try Data().write(to: hold)
+            let environment = Self.environment(directory, slots: 6, seconds: 0.1, extra: ["FAKE_HOLD": hold.path])
             let log = directory.appendingPathComponent("run.log")
             let runner = try Self.start(["run", queue.path, "--parts", "6", "--workers", "3", "--", "Sources/A.swift"], environment, output: log)
             #expect(Self.waitUntil(30) { FileManager.default.fileExists(atPath: queue.appendingPathComponent("plan.json").path) })
             let extra = try (0..<2).map { _ in try Self.start(["work", queue.path], environment) }
+            // Every worker, the two of `work` too, holds a part (a part's shell takes its slot after the queue logs its
+            // start): of 6 slots, background parts may hold 5, one per worker
+            let taken = { (1...6).filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0 == 1 ? "slot" : "slot\($0)").path) }.count }
+            #expect(Self.waitUntil(60) { taken() == 5 })
+            try FileManager.default.removeItem(at: hold)
             for process in [runner] + extra {
                 process.waitUntilExit()
             }
@@ -154,11 +163,15 @@ import Testing
         }
     }
 
-    /// Background parts leave the reserved slot to a pull request, which takes it while they run.
+    /// Background parts leave the reserved slot to a pull request, which takes it while they run. The parts run until
+    /// the test removes the file FAKE_HOLD, so that a loaded Mac, on which the steps below take longer, does not end
+    /// them in the middle (#503).
     @Test func aPullRequestTakesTheReservedSlotDuringTheRun() throws {
         try withTemporaryDirectory { directory in
             let queue = directory.appendingPathComponent("queue")
-            let environment = Self.environment(directory, slots: 3, seconds: 5)
+            let hold = directory.appendingPathComponent("hold")
+            try Data().write(to: hold)
+            let environment = Self.environment(directory, slots: 3, seconds: 0.1, extra: ["FAKE_HOLD": hold.path])
             let runner = try Self.start(["run", queue.path, "--parts", "4", "--workers", "3", "--", "Sources/A.swift"], environment)
             let taken = { ["slot", "slot2", "slot3"].filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }.count }
             // Two of the three slots go to parts; the third stays free while the third part waits for a slot
@@ -170,6 +183,8 @@ import Testing
             #expect(background.status == 1, "\(background.output)")
             let pull = try #require(runProcess("/bin/sh", ["-c", "\"$0\" \"$1\" acquire --no-wait 'PR 1 checks' && \"$0\" \"$1\" release", "/usr/bin/python3", Self.slots(directory)], environment: environment))
             #expect(pull.status == 0, "\(pull.output)")
+            #expect(taken() == 2)
+            try FileManager.default.removeItem(at: hold)
             runner.waitUntilExit()
             #expect(runner.terminationStatus == 0)
             #expect(try Self.states(queue, environment).values.allSatisfy { $0 == "done" })
@@ -181,7 +196,10 @@ import Testing
     @Test func anInterruptedRunIsContinuedAndMergedOnce() throws {
         try withTemporaryDirectory { directory in
             let queue = directory.appendingPathComponent("queue")
-            let environment = Self.environment(directory, seconds: 5)
+            // The parts run until the signal (FAKE_HOLD stays), however long a loaded Mac takes to start them (#503)
+            let hold = directory.appendingPathComponent("hold")
+            try Data().write(to: hold)
+            let environment = Self.environment(directory, seconds: 0.1, extra: ["FAKE_HOLD": hold.path])
             let runner = try Self.start(["run", queue.path, "--parts", "6", "--workers", "3", "--", "Sources/A.swift"], environment)
             // Once the three parts have started (each has its selection.json) and the stand-in waits for its end
             #expect(Self.waitUntil(30) {
@@ -403,8 +421,12 @@ import Testing
     @Test func moreSlotsAddWorkersButNeverRenumberTheSplit() throws {
         try withTemporaryDirectory { directory in
             let queue = directory.appendingPathComponent("queue")
-            // Two slots: one for background parts
-            let runner = try Self.start(["run", queue.path, "--parts", "4", "--", "Sources/A.swift"], Self.environment(directory, slots: 2, seconds: 2))
+            // Two slots: one for background parts. The parts run until the added worker holds one too (#507): on a loaded
+            // Mac, the first worker could otherwise run every part before the second starts
+            let hold = directory.appendingPathComponent("hold")
+            try Data().write(to: hold)
+            let runner = try Self.start(["run", queue.path, "--parts", "4", "--", "Sources/A.swift"],
+                                        Self.environment(directory, slots: 2, seconds: 0.1, extra: ["FAKE_HOLD": hold.path]))
             #expect(Self.waitUntil(30) {
                 (try? Self.events(queue).filter { $0["event"] as? String == "start" }.count) == 1
             })
@@ -412,9 +434,17 @@ import Testing
             #expect(renumbered.status == 2 && renumbered.output.contains("never renumbered"), "\(renumbered.output)")
             let other = try Self.run(["run", queue.path, "--", "Sources/B.swift"], Self.environment(directory))
             #expect(other.status == 2 && other.output.contains("give no arguments to continue it"), "\(other.output)")
+            // The first part holds its slot (its shell takes it after the queue logs its start), so that the added
+            // worker's part does not take the one slot that the first worker's limit leaves it
+            let taken = { ["slot", "slot2", "slot3"].filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }.count }
+            #expect(Self.waitUntil(60) { taken() == 1 })
             // Three slots: a second background part may run
-            let added = try Self.run(["work", queue.path], Self.environment(directory, slots: 3, seconds: 1))
-            #expect(added.status == 0, "\(added.output)")
+            let added = try Self.start(["work", queue.path], Self.environment(directory, slots: 3, seconds: 0.1, extra: ["FAKE_HOLD": hold.path]))
+            // Both parts hold their slots
+            #expect(Self.waitUntil(60) { taken() == 2 })
+            try FileManager.default.removeItem(at: hold)
+            added.waitUntilExit()
+            #expect(added.terminationStatus == 0)
             runner.waitUntilExit()
             let events = try Self.events(queue)
             // The times parts held slots: from the acquisition to the end
@@ -460,7 +490,9 @@ import Testing
     @Test func aPartStoppedBeforeItsReportStartsAgain() throws {
         try withTemporaryDirectory { directory in
             let queue = directory.appendingPathComponent("queue")
-            let environment = Self.environment(directory, seconds: 5, extra: ["FAKE_STOP_BEFORE_REPORT": "1"])
+            let hold = directory.appendingPathComponent("hold")    // the parts run until the signal (#503)
+            try Data().write(to: hold)
+            let environment = Self.environment(directory, seconds: 0.1, extra: ["FAKE_STOP_BEFORE_REPORT": "1", "FAKE_HOLD": hold.path])
             let runner = try Self.start(["run", queue.path, "--parts", "2", "--workers", "2", "--", "Sources/A.swift"], environment)
             #expect(Self.waitUntil(30) {
                 (1...2).allSatisfy { FileManager.default.fileExists(atPath: queue.appendingPathComponent("part-\($0)/selection.json").path) }
@@ -507,12 +539,62 @@ import Testing
         }
     }
 
+    /// A part stopped in its last check (`stoppedCheck`) is started again, not continued: --resume cannot complete
+    /// that check. A part whose report says that a resume could not repeat it (`checksNotRepeated`) is failed (#474).
+    @Test func aPartStoppedInItsLastCheckStartsAgain() throws {
+        try withTemporaryDirectory { directory in
+            let queue = directory.appendingPathComponent("queue")
+            let environment = Self.environment(directory, seconds: 0.1)
+            let first = try Self.run(["run", queue.path, "--parts", "1", "--workers", "1", "--", "Sources/A.swift"], environment)
+            #expect(first.status == 0, "\(first.output)")
+            let path = queue.appendingPathComponent("part-1/report.json")
+            var report = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+            report["interrupted"] = true
+            report["timeLimitReached"] = true
+            report["stoppedCheck"] = "finalBaseline"
+            try JSONSerialization.data(withJSONObject: report).write(to: path)
+            #expect(try Self.states(queue, environment) == ["1": "interrupted"])
+            let again = try Self.run(["run", queue.path, "--workers", "1"], environment)
+            #expect(again.status == 0, "\(again.output)")
+            let modes = try Self.events(queue).filter { $0["event"] as? String == "start" }.compactMap { $0["mode"] as? String }
+            #expect(modes == ["start", "restart"], "\(modes)")
+
+            // Killed in its last checks, without a report: its journal says that it reached them, so it is not resumed
+            let journal = queue.appendingPathComponent("part-1/work/journal/observations.jsonl")
+            let selection = queue.appendingPathComponent("part-1/selection.json")
+            let started = try #require((try JSONSerialization.jsonObject(with: Data(contentsOf: selection)) as? [String: Any])?["startedAt"] as? String)
+            try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+            func hasObservations(_ lines: [String]) throws -> String {
+                try Data((["{\"header\":{\"startedAt\":\"\(started)\"}}"] + lines).joined(separator: "\n").appending("\n").utf8).write(to: journal)
+                let code = """
+                import importlib.util, sys
+                spec = importlib.util.spec_from_file_location("queue", sys.argv[1])
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                print(module.journal_has_observations(sys.argv[2], 1))
+                """
+                let result = try #require(runProcess("/usr/bin/python3", ["-I", "-c", code, try Self.script(of: environment), queue.path]))
+                return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            #expect(try hasObservations([#"{"settled":{"key":"k"}}"#]) == "True")
+            #expect(try hasObservations([#"{"settled":{"key":"k"}}"#, #"{"checksStarted":{"workers":[0]}}"#]) == "False")
+
+            var resumed = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+            resumed["checksNotRepeated"] = ["worker 2"]
+            try JSONSerialization.data(withJSONObject: resumed).write(to: path)
+            #expect(try Self.states(queue, environment) == ["1": "failed"])
+        }
+    }
+
     /// A worker that is killed leaves its part running in its shell, which keeps the slot and the claim until the
     /// part ends; then the split goes on.
     @Test func aPartOutlivesItsKilledWorkerAndKeepsItsSlot() throws {
         try withTemporaryDirectory { directory in
             let queue = directory.appendingPathComponent("queue")
-            let environment = Self.environment(directory, seconds: 3)
+            // The part runs until the test has seen it outlive its worker (#507)
+            let hold = directory.appendingPathComponent("hold")
+            try Data().write(to: hold)
+            let environment = Self.environment(directory, seconds: 0.1, extra: ["FAKE_HOLD": hold.path])
             let planned = try Self.run(["run", queue.path, "--parts", "2", "--workers", "1", "--", "Sources/A.swift"],
                                        Self.environment(directory, seconds: 0.1, extra: ["SELF_MUTATION_QUEUE_COMMAND": "/usr/bin/false"]))
             // A command that ends without starting the part: the part fails after two such ends, not in a loop
@@ -531,7 +613,8 @@ import Testing
             worker.waitUntilExit()
             #expect(FileManager.default.fileExists(atPath: slot))
             #expect(try Self.states(queue, environment)["1"] == "running")
-            #expect(Self.waitUntil(30) { !FileManager.default.fileExists(atPath: slot) })
+            try FileManager.default.removeItem(at: hold)
+            #expect(Self.waitUntil(60) { !FileManager.default.fileExists(atPath: slot) })
             let rest = try Self.run(["run", queue.path, "--workers", "1"], Self.environment(directory, seconds: 0.1))
             #expect(rest.status == 0, "\(rest.output)")
             #expect(try Self.states(queue, environment).values.allSatisfy { $0 == "done" })
@@ -688,6 +771,19 @@ import Testing
 /// scripts/self-mutation-split-replay.py: one selection split into n parts on the slots of heavy-slot.py.
 @Suite struct SelfMutationSplitReplayTests {
     static let script = repositoryRoot.appendingPathComponent("scripts/self-mutation-split-replay.py").path
+
+    /// Short arrivals take slots and count among the waits of pull requests; background lines are ignored.
+    @Test func shortArrivalsAreReplayedWithThePullRequests() throws {
+        try withTemporaryDirectory { directory in
+            let arrivals = directory.appendingPathComponent("arrivals.txt")
+            try "0 short 5\n0 foreground 5\n0 background 60\n".write(to: arrivals, atomically: true, encoding: .utf8)
+            let result = try #require(runProcess("/usr/bin/python3", [Self.script, "--synthetic", "200", "--parts", "2", "--slots", "3",
+                                                                       "--arrivals", arrivals.path, "--json"]))
+            #expect(result.status == 0, "\(result.output)")
+            let json = try #require(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+            #expect((json["splits"] as? [[String: Any]])?.first?["pull_requests"] as? Int == 2, "\(result.output)")
+        }
+    }
 
     @Test func comparesSplitsOfARecordedSelection() throws {
         try withTemporaryDirectory { directory in

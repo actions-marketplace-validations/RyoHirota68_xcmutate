@@ -212,6 +212,131 @@ import Testing
         }
     }
 
+    /// Files named like options after `--` are files (#478): the config file's base and gate stay, the mutants are
+    /// those of the changed lines only, and the command offered keeps the files byte for byte. The same option before
+    /// the separator still replaces the file's value.
+    @Test(.enabled(if: available)) func filesNamedLikeOptionsAfterTheSeparatorKeepTheConfiguredSettings() throws {
+        let files = ["--since=Example.swift", "--fail-under=Example.swift"]
+        let config = "run:\n  package: .\n  runner: swiftpm\n  since: HEAD\n  failUnder: 80\n"
+        try withRepository(extra: ["xcmutate.yml": config, files[0]: Self.function, files[1]: Self.function]) { directory in
+            for file in files { try append(Self.added, to: file, in: directory) }
+            let result = try xcmutate(["plan", "--json", "--"] + files, in: directory)
+            #expect(result.status == 0, "\(result.stdout)\(result.stderr)")
+            let plan = try result.plan()
+            let base = try #require(plan["base"] as? [String: Any])
+            #expect(base["ref"] as? String == "HEAD" && base["source"] as? String == "config")
+            let settings = try #require(plan["settings"] as? [[String: String]])
+            #expect(settings.contains { $0["option"] == "--fail-under" && $0["value"] == "80" && $0["source"] == "config" })
+            #expect(settings.contains { $0["option"] == "--since" && $0["value"] == "HEAD" && $0["source"] == "config" })
+            // Only the added functions, as `list` selects the changed lines of the same files
+            let keys = try #require((plan["mutants"] as? [String: Any])?["selectedKeys"] as? [String])
+            #expect(!keys.isEmpty && keys.allSatisfy { $0.contains("added(_:)") })
+            #expect(keys.sorted() == (try listedKeys(["--since", "HEAD", "--"] + files, in: directory)).sorted())
+            let run = try #require(plan["run"] as? [String: Any])
+            #expect(run["arguments"] as? [String] == ["xcmutate", "run", "--"] + files)
+            // The text plan offers the same command
+            let text = try xcmutate(["plan", "--"] + files, in: directory)
+            #expect(text.stdout.contains("\n  " + (run["commandLine"] as? String ?? "?") + "\n"), "\(text.stdout)")
+            // Before the separator, the command line wins
+            let typed = try xcmutate(["plan", "--json", "--fail-under", "90", "--"] + files, in: directory).plan()
+            #expect((typed["settings"] as? [[String: String]])?.contains { $0["option"] == "--fail-under" && $0["value"] == "90" && $0["source"] == "command line" } == true)
+            #expect((typed["base"] as? [String: Any])?["source"] as? String == "config")
+        }
+    }
+
+    static let iOSOnly = "#if os(iOS)\nfunc onIOS(_ a: Int) -> Bool {\n    return a == 0\n}\n#endif\n"
+    static let macOSOnly = "#if os(macOS)\nfunc onMac(_ a: Int) -> Bool {\n    return a > 1\n}\n#endif\n"
+
+    /// What the run selects before its build, as it says on standard error: `<n> mutants in <m> files (<k> ignored)`,
+    /// and with --shard the share of the candidates. A fake `swift` stops it at the build, after the selection.
+    private func runSelection(_ arguments: [String], in directory: URL) throws -> (selected: Int, ignored: Int, shardLine: String?) {
+        let bin = directory.deletingLastPathComponent().appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try writeExecutable("#!/bin/sh\nexit 1\n", to: bin.appendingPathComponent("swift"))
+        let work = directory.deletingLastPathComponent().appendingPathComponent("work-\(UUID().uuidString)").path
+        let result = try xcmutate(["run"] + arguments + ["--work-dir", work, "--no-caffeinate"], in: directory,
+                                  environment: ["PATH": bin.path + ":/usr/bin:/bin"])
+        let lines = result.stderr.split(separator: "\n").map(String.init)
+        let line = try #require(lines.first { $0.contains(" in ") && $0.contains(" ignored)") && $0.contains(" mutant") }, "\(result.stdout)\(result.stderr)")
+        let numbers = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        return (numbers.first ?? -1, numbers.last ?? -1, lines.first { $0.contains("--shard ") })
+    }
+
+    /// The plan evaluates `#if` for the destination as the run reads it: `macOS` (any case) is `platform=macOS`, and a
+    /// destination given in a profile counts as one given on the command line. A change only inside `#if os(iOS)` is
+    /// nothing to run for macOS with either spelling; with a branch for macOS as well, the same keys are selected, with
+    /// --max-mutants and --shard too, and the run counts what the plan counts. The command keeps the spelling typed.
+    @Test(.enabled(if: available)) func theDestinationIsReadAsTheRunReadsIt() throws {
+        let config = "run:\n  package: .\n  runner: swiftpm\nprofiles:\n  mac:\n    destination:\n      - macOS\n"
+        try withRepository(extra: ["Sources/Lib/P.swift": Self.iOSOnly, "xcmutate.yml": config]) { directory in
+            try write(Self.iOSOnly.replacingOccurrences(of: "a == 0", with: "a == 1"), "Sources/Lib/P.swift", in: directory)
+            let spellings: [[String]] = [["--destination", "macOS"], ["--destination", "MACOS"], ["--destination", "platform=macOS"], [], ["--profile", "mac"]]
+            for destination in spellings {
+                let typed = ["--since", "HEAD", "--package", ".", "--runner", "swiftpm"] + destination
+                let result = try xcmutate(["plan", "--json"] + typed, in: directory)
+                #expect(result.status == 4, "\(destination): \(result.stdout)\(result.stderr)")
+                let plan = try result.plan()
+                #expect(plan["status"] as? String == "noCandidates", "\(destination)")
+                let mutants = try #require(plan["mutants"] as? [String: Any])
+                #expect(mutants["candidates"] as? Int == 0 && mutants["ignored"] as? Int == 1, "\(destination): \(mutants)")
+                let deferred = plan["deferred"] as? [[String: String]] ?? []
+                #expect(!deferred.contains { $0["setting"] == "#if os(…) branches" }, "\(destination): \(deferred)")
+                let run = try runSelection(typed, in: directory)
+                #expect(run.selected == 0 && run.ignored == 1, "\(destination): \(run)")
+            }
+
+            // A branch for macOS as well
+            try append(Self.macOSOnly, to: "Sources/Lib/P.swift", in: directory)
+            // `list` counts every branch: the keys of the branch for macOS, in its order
+            let every = try listedKeys(["--since", "HEAD"], in: directory)
+            let listed = every.filter { $0.contains("::onMac(") }
+            #expect(!listed.isEmpty && every.count == listed.count + 1 && every.contains { $0.contains("::onIOS(") }, "\(every)")
+            for limits in [[], ["--max-mutants", "1"], ["--shard", "1/2"], ["--shard", "2/2"]] {
+                var selections: [[String]] = []
+                for destination in spellings {
+                    let typed = ["--since", "HEAD", "--package", ".", "--runner", "swiftpm"] + destination + limits
+                    let result = try xcmutate(["plan", "--json"] + typed, in: directory)
+                    let plan = try result.plan()
+                    #expect(plan["planVersion"] as? Int == 1)
+                    let mutants = try #require(plan["mutants"] as? [String: Any], "\(destination) \(limits): \(result.stdout)")
+                    let keys = try #require(mutants["selectedKeys"] as? [String])
+                    #expect(mutants["candidates"] as? Int == listed.count && mutants["ignored"] as? Int == 1, "\(destination) \(limits): \(mutants)")
+                    #expect(keys.allSatisfy { $0.contains("onMac") }, "\(destination) \(limits): \(keys)")
+                    selections.append(keys)
+                    if destination == spellings[0] {
+                        let run = try runSelection(typed, in: directory)
+                        #expect(run.selected == keys.count && run.ignored == 1, "\(destination) \(limits): \(run) \(keys)")
+                        if limits.first == "--shard" {
+                            #expect(run.shardLine?.contains("of \(listed.count) mutants") == true, "\(run)")
+                        }
+                    }
+                    if !keys.isEmpty {
+                        #expect((plan["run"] as? [String: Any])?["arguments"] as? [String] == ["xcmutate", "run"] + typed)
+                    }
+                }
+                #expect(Set(selections.map { $0 }).count == 1, "\(limits): \(selections)")
+                if limits.isEmpty { #expect(selections[0] == listed) }
+            }
+            // The setting keeps its spelling and its source
+            let settings = try #require(try xcmutate(["plan", "--json", "--since", "HEAD", "--profile", "mac"], in: directory).plan()["settings"] as? [[String: String]])
+            #expect(settings.contains { $0["option"] == "--destination" && $0["value"] == "macOS" && $0["source"] == "profile mac" }, "\(settings)")
+
+            // A shorthand that is not one is a question about the options, and a simulator's UDID that this Mac does
+            // not have is a platform that is not known: every branch is counted, and the plan says so
+            let wrong = try xcmutate(["plan", "--json", "--since", "HEAD", "--package", ".", "--destination", "iPhone"], in: directory)
+            let questions = try #require(try wrong.plan()["questions"] as? [[String: Any]])
+            #expect(questions.contains { $0["kind"] as? String == "options" && ($0["question"] as? String)?.contains("--destination iPhone") == true }, "\(questions)")
+            let udid = "AAAAAAAA-0000-0000-0000-000000000003"
+            for destination in [udid, "id=\(udid)"] {
+                let unknown = try xcmutate(["plan", "--json", "--since", "HEAD", "--package", ".", "--scheme", "Lib", "--destination", destination], in: directory).plan()
+                let deferred = try #require(unknown["deferred"] as? [[String: String]], "\(unknown)")
+                #expect(deferred.contains { $0["setting"] == "#if os(…) branches" && $0["reason"]?.contains("--destination id=\(udid)") == true && $0["reason"]?.contains("not known") == true }, "\(deferred)")
+                let mutants = try #require(unknown["mutants"] as? [String: Any])
+                #expect(mutants["ignored"] as? Int == 0 && mutants["selectedKeys"] as? [String] == every, "\(mutants)")
+            }
+        }
+    }
+
     /// Nothing is built, tested, prepared or written: fake `swift`, `xcodebuild` and `xcrun` on the path record any
     /// call, `--prepare` would create a file, and the checkout, the home directory and the temporary directory are
     /// compared before and after.
@@ -350,6 +475,76 @@ import Testing
             let accepted = try xcmutate(["plan", "--json"] + swiftpm, in: directory)
             #expect(accepted.status == 3, "\(accepted.stdout)")
             #expect(try accepted.plan()["run"] == nil)
+        }
+    }
+
+    /// The estimate (#417): from a comparable report given with --timing-report, with the time limit compared and a
+    /// warning when the fixed costs alone reach it; text and JSON say the same; the run's command is the one without
+    /// --timing-report, and a report that does not fit is refused with the reason while the plan stays ready.
+    @Test(.enabled(if: available)) func theEstimateComesFromAComparableReportAndNeverChangesTheRun() throws {
+        try withRepository { directory in
+            try append(Self.added + "func many(_ a: Int, _ b: Int) -> Int {\n    return a + b * 2 - 1\n}\n", to: "Sources/Lib/A.swift", in: directory)
+            let root = directory.resolvingSymlinksInPath().path
+            let report = directory.deletingLastPathComponent().appendingPathComponent("last.json")
+            try RunTimeEstimateTests.report(root: root).write(to: report)
+            // One process per mutant, as the report's run: --shared-process auto would choose from the number of mutants
+            let typed = ["--since", "HEAD", "--package", ".", "--runner", "swiftpm", "--shared-process", "off", "--time-limit", "2m"]
+            let result = try xcmutate(["plan", "--json"] + typed + ["--timing-report", report.path], in: directory)
+            #expect(result.status == 0, "\(result.stdout)\(result.stderr)")
+            let plan = try result.plan()
+            let estimate = try #require(plan["estimate"] as? [String: Any])
+            #expect(estimate["source"] as? String == "report" && estimate["rejected"] == nil)
+            #expect(estimate["afterBuild"] as? Bool == false && estimate["lowSeconds"] as? Double != nil)
+            let budget = try #require(estimate["budget"] as? [String: Any])
+            #expect(budget["verdict"] as? String == "fixedCostsExceed" && budget["fixedSeconds"] as? Double == 160 && budget["beforeMutantsSeconds"] as? Double == 130)
+            #expect((plan["warnings"] as? [String])?.contains { $0.hasPrefix("--time-limit 2m: what the run spends before its first mutant (estimated 2 min) reaches the limit") } == true)
+            // The estimate never changes the run
+            let run = try #require(plan["run"] as? [String: Any])
+            #expect(run["arguments"] as? [String] == ["xcmutate", "run"] + typed)
+            let without = try xcmutate(["plan", "--json"] + typed, in: directory).plan()
+            #expect((without["run"] as? [String: Any])?["arguments"] as? [String] == run["arguments"] as? [String])
+            // The guide measured on macOS only: on Linux there is no estimate without a report
+            #if os(macOS)
+            let guideSource = "guide"
+            #else
+            let guideSource = "none"
+            #endif
+            #expect((without["estimate"] as? [String: Any])?["source"] as? String == guideSource)
+            // The text says what the JSON says
+            let text = try xcmutate(["plan"] + typed + ["--timing-report=\(report.path)"], in: directory).stdout
+            let low = try #require(estimate["lowSeconds"] as? Double)
+            let high = try #require(estimate["highSeconds"] as? Double)
+            let range = RunTimeEstimate.duration(low) == RunTimeEstimate.duration(high) ? "about \(RunTimeEstimate.duration(low))"
+                : "\(RunTimeEstimate.duration(low)) to \(RunTimeEstimate.duration(high))"
+            #expect(text.contains("Estimate: \(range) (from the report \(report.path)"), "\(text)")
+            #expect(text.contains("Time limit 2m: what comes before the first mutant (2 min"), "\(text)")
+            // Over the limit: a bounded command with --max-mutants right after run, never after a `--` of the typed files
+            let files = ["--", "Sources/Lib/A.swift"]
+            let over = try xcmutate(["plan", "--json", "--since", "HEAD", "--package", ".", "--runner", "swiftpm", "--shared-process", "off", "--time-limit", "180", "--timing-report", report.path] + files, in: directory).plan()
+            let selected = try #require((over["mutants"] as? [String: Any])?["selected"] as? Int)
+            try #require(selected >= 2, "\(over)")
+            let bounded = try #require(((over["estimate"] as? [String: Any])?["budget"] as? [String: Any])?["bounded"] as? [String: Any])
+            #expect(bounded["maxMutants"] as? Int == 1 && bounded["leftOut"] as? Int == selected - 1)
+            let boundedArguments = try #require(bounded["arguments"] as? [String])
+            #expect(boundedArguments.prefix(4) == ["xcmutate", "run", "--max-mutants", "1"] && boundedArguments.suffix(2) == files[...], "\(boundedArguments)")
+            // A report of another runner: refused with the reason, and the plan stays ready with the guide's range
+            try RunTimeEstimateTests.report(runner: "xcodebuild", root: root).write(to: report)
+            let refused = try xcmutate(["plan", "--json"] + typed + ["--timing-report", report.path], in: directory)
+            #expect(refused.status == 0)
+            let refusedPlan = try refused.plan()
+            let other = try #require(refusedPlan["estimate"] as? [String: Any])
+            #expect(other["rejected"] as? String == "it ran with --runner xcodebuild, and the planned run with swiftpm" && other["source"] as? String == guideSource)
+            // A container is compared as typed, relative to the directory of the command, as the report records it
+            try RunTimeEstimateTests.report(root: root) { object in
+                object["reproduction"] = ["mutantArguments": [String](), "projectArguments": ["--package", "../.", "--runner", "swiftpm"], "directory": "Sources"]
+            }.write(to: report)
+            let fromBelow = try xcmutate(["plan", "--json", "--since", "HEAD", "--package", "../.", "--runner", "swiftpm", "--shared-process", "off", "--timing-report", report.path],
+                                         in: directory.appendingPathComponent("Sources")).plan()
+            #expect((fromBelow["estimate"] as? [String: Any])?["source"] as? String == "report", "\(fromBelow["estimate"] ?? "")")
+            // A file that is not there: refused, not a failure of the plan
+            let missing = try xcmutate(["plan", "--json"] + typed + ["--timing-report", "nowhere.json"], in: directory)
+            let missingEstimate = try missing.plan()["estimate"] as? [String: Any]
+            #expect(missing.status == 0 && missingEstimate?["rejected"] as? String == "it cannot be read")
         }
     }
 

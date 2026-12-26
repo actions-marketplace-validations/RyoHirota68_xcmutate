@@ -204,13 +204,6 @@ public struct RunLayout: Sendable {
     }
 }
 
-/// Prints progress to standard error.
-func progress(_ message: String) {
-    RunProgress.printed(message)
-    guard !ProgressOutput.silent else { return }
-    FileHandle.standardError.write(Data("\(ToolInfo.name): \(message)\n".utf8))
-}
-
 enum ProgressOutput {
     /// True inside the tool's own unit tests (the test process has XCTest loaded; the tool's executable never has):
     /// the lines that tests of the executor make the tool print (warnings they provoke on purpose among them) would
@@ -258,12 +251,21 @@ public final class RunSession {
     /// routed to it (`InterruptHandler`). It belongs to this run alone; another session in the process has its own.
     public let stop: RunStop
 
-    /// - Parameter stop: The stop of the run; the command line gives the one that its signal handler reaches. One stop
-    ///   serves one run: a stop that was set stays set.
-    public init(config: RunConfiguration, stop: RunStop = RunStop()) {
+    /// Where this run's phases, progress lines and mutants go. The run ends the phase it began when `run()` returns or
+    /// throws; the file and its `runEnd` belong to the caller (`ProgressRecorder`).
+    public let recorder: ProgressRecorder
+    /// The phase that this run began last, for ending it when the run returns.
+    private var phaseID: UInt64?
+
+    /// - Parameters:
+    ///   - stop: The stop of the run; the command line gives the one that its signal handler reaches. One stop serves
+    ///     one run: a stop that was set stays set.
+    ///   - progress: Where the run's progress goes; the command line gives the recorder of its command.
+    public init(config: RunConfiguration, stop: RunStop = RunStop(), progress: ProgressRecorder = .process) {
         self.config = config
         policy = ExecutionPolicy(config)
         self.stop = stop
+        recorder = progress
         let work = config.workDirectory
         layout = RunLayout(root: config.root, copyRoot: config.copyRoot, workDirectory: work)
         sourceDirectory = layout.rootInCopy
@@ -279,8 +281,25 @@ public final class RunSession {
             forWorkDirectory: work.standardizedFileURL.resolvingSymlinksInPath().path))
     }
 
+    /// A progress line of this run.
+    func progress(_ message: String) { recorder.print(message) }
+
+    /// A phase of this run begins (the one before ends).
+    private func beginPhase(_ name: String, hint: (() -> String?)? = nil) {
+        phaseID = recorder.begin(name, hint: hint)
+    }
+
+    /// The phase that this run began last ends, if it is still open, and its hint is let go.
+    private func endPhase() {
+        if let phaseID { recorder.end(phaseID) }
+        phaseID = nil
+    }
+
     public func run() throws -> RunReport {
-        defer { journal.close() }
+        defer {
+            endPhase()
+            journal.close()
+        }
         let totalStart = Date()
         var durations = RunDurations()
         var warnings: [RunWarning] = config.initialWarnings
@@ -327,74 +346,22 @@ public final class RunSession {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
 
-        // 1. Generation (only reads the sources in the user's working tree; does not rewrite them)
+        // 1. Generation and selection (only reads the sources in the user's working tree; does not rewrite them)
         var start = Date()
-        let generated: MutantSelection.Generated
-        do {
-            generated = try MutantSelection.generate(files: config.files, root: config.root, changedLines: config.changedLines, options: config.generatorOptions)
-        } catch let error as MutantSelection.Unreadable {
-            throw RunError.stage("read", error.description, log: nil)
-        }
-        let sources = generated.sources
-        let allMutants = generated.mutants
-        let ignored = generated.ignored
-        let skipped = generated.skipped
-        let allKeys = generated.allKeys
-        /// The number of switches: the mutants are numbered from 0 across the files
-        let nextID = allMutants.count
-        for warning in generated.warnings {
-            progress("warning: " + warning.message)
-            warnings.append(warning)
-        }
+        let selection = try SelectedMutants.make(config, say: progress)
+        warnings += selection.warnings
+        let sources = selection.sources
+        let selected = selection.selected
+        let allKeys = selection.allKeys
+        let ignored = selection.ignored
+        let skipped = selection.skipped
+        let sampling = selection.sampling
+        let sampleRanks = selection.sampleRanks
+        let shardInfo = selection.shard
+        let macroTargetFiles = selection.macroTargetFiles
+        let nextID = selection.switchCount
         var testSelection: RunReport.TestSelection?
         var acceptance: RunReport.Acceptance?
-        var selected = allMutants
-        // --retry-unresolved with no gaps selects nothing (an empty --only selects everything)
-        if !config.onlyKeys.isEmpty || config.retryingGaps {
-            let keys = Set(config.onlyKeys)
-            selected = allMutants.filter { keys.contains($0.key) }
-            let unknown = keys.subtracting(selected.map(\.key)).sorted()
-            // A key that names nothing is a mistake of the caller (a typing error, or the code changed and with it the key).
-            // Reporting "0 mutants, nothing survived" would look like success
-            guard !selected.isEmpty || config.retryingGaps else {
-                throw RunError.stage("only", "none of the \(keys.count) keys given with --only names a mutant of this version of the sources (first: \(unknown.first.map(RetryUnresolved.shown(key:)) ?? "")). A key changes when the code it names changes: run again without --only and take the keys from that report", log: nil)
-            }
-            let option = config.retryingGaps ? "--retry-unresolved" : "--only"
-            for key in unknown {
-                progress("warning: \(option): no mutant with key \(RetryUnresolved.shown(key: key))")
-                warnings.append(RunWarning(kind: "unknownKey", message: "\(option): no mutant with key \(RetryUnresolved.shown(key: key))", key: key))
-            }
-            // The numbers side by side: a key that never reached the tool (a list cut short by the shell) shows here
-            progress("\(option): \(config.onlyKeys.count) keys given\(keys.count < config.onlyKeys.count ? " (\(keys.count) different ones)" : ""), \(selected.count) mutants selected")
-        }
-        var sampling: RunReport.Sampling?
-        /// The place of each sampled key in the order in which a sampled run runs its mutants (`MutantSample.ordered`)
-        var sampleRanks: [String: Int]?
-        if let limit = config.maxMutants, let sample = MutantSelection.sample(selected, limit: limit) {
-            // Which mutants: decided by their stable keys alone, so that the same sources give the same sample on every
-            // machine and a change elsewhere in the code moves few mutants in or out of it
-            sampleRanks = sample.ranks
-            sampling = sample.sampling
-            let message = MutantSelection.samplingMessage(sample.sampling)
-            selected = sample.mutants
-            progress(message)
-            warnings.append(RunWarning(kind: "sampled", message: message))
-        }
-        var shardInfo: RunReport.Shard?
-        if let shard = config.shard {
-            // After --only and --max-mutants, so that the shards together hold what one run would (--max-mutants 100
-            // gives 100 mutants over all shards)
-            let share = MutantSelection.shard(selected, index: shard.index, count: shard.count)
-            shardInfo = share.shard
-            selected = share.mutants
-            progress("--shard \(shard.index)/\(shard.count): \(selected.count) of \(share.shard.candidates) mutants")
-        }
-        // Files of macro targets: their mutants take effect only in macro-expansion tests, which every report says
-        let macroTargetFiles = MacroTargets.locate(files: Array(Set(selected.map(\.file))).sorted(), root: config.root)
-        if let warning = MacroTargets.warning(mutantCount: selected.filter { macroTargetFiles[$0.file] != nil }.count, files: macroTargetFiles) {
-            progress("warning: " + warning.message)
-            warnings.append(warning)
-        }
         durations.generationSeconds = Date().timeIntervalSince(start)
         progress("\(selected.count) mutant\(selected.count == 1 ? "" : "s") in \(config.files.count) file\(config.files.count == 1 ? "" : "s") (\(ignored.count) ignored)")
         let timeLimit = config.timeLimit.map { TimeLimit(seconds: $0, describedAs: config.timeLimitText ?? "\(Int($0))s", stopping: stop) }
@@ -417,6 +384,17 @@ public final class RunSession {
             results[m.id] = result
         }
         var interrupted = false
+        // The check that the run was stopped in after its last mutant, and the checks of the earlier run that --resume
+        // continues that cannot be repeated (#474)
+        var stoppedCheck: RunEnd.Phase?
+        var checksNotRepeated: [String] = []
+        func noteChecksNotRepeated(_ places: [String]) {
+            guard !places.isEmpty else { return }
+            checksNotRepeated = places
+            let message = "The earlier run ended before its check for state left by earlier runs had an outcome on \(places.joined(separator: ", ")). This run cannot repeat that check (it makes the work copy anew, the simulators made for workers are gone, and a destination may have run other work since): the results of the earlier run stand without it, a gate is not confirmed (exit code 7), and they are not kept for --reuse. Run again without --resume to have them checked."
+            progress("warning: " + message)
+            warnings.append(RunWarning(kind: "checkNotRepeated", message: message))
+        }
         var pending: [String] = []
         var resumedCount = 0
         var reuseSummary: RunReport.ReuseSummary?
@@ -447,7 +425,7 @@ public final class RunSession {
                 ignored: config.onlyKeys.isEmpty ? ignored : [], warnings: warnings,
                 testSelection: testSelection, acceptance: acceptance, generator: config.generatorOptions.settingsDescription,
                 started: totalStart, finished: Date(), commit: commit, interrupted: interrupted,
-                timeLimitReached: stop.timeLimitReached, gateDecision: stop.gateDecision,
+                timeLimitReached: stop.timeLimitReached, gateDecision: stop.gateDecision, stoppedCheck: stoppedCheck, checksNotRepeated: checksNotRepeated,
                 sampling: sampling, shard: shardInfo, pendingKeys: pending, resumedCount: resumedCount, reuse: reuseSummary,
                 settings: config.settings, reproduction: config.reproduction, excluded: config.excluded,
                 macroTargetFiles: macroTargetFiles, filesGiven: config.filesWereGiven).build()
@@ -474,6 +452,13 @@ public final class RunSession {
                 throw RunError.stage("resume", "the journal of the run that was started at \(header.startedAt) (tool \(header.toolVersion)) records one observation per line, a form this version does not continue: a line may be half of a mutant's result. Run without --resume to start anew", log: nil)
             }
             progress("resuming the run started at \(header.startedAt): \(journal.settled.count) mutants already observed, \(journal.compileErrors.count) known compile errors")
+            // What the journal recorded about the checks of the earlier runs, before this run adds its own
+            let earlierChecks = journal.stoppedChecks
+            noteChecksNotRepeated(Self.checksNotRepeated(earlierChecks))
+            // What the earlier run saw before it was stopped stays in the report
+            for leak in earlierChecks.flatMap({ $0.stateLeaks ?? [] }) where !warnings.contains(leak) {
+                warnings.append(leak)
+            }
         } else {
             // A run that was stopped before its end left results that --resume would use; starting anew discards them
             let earlier = Journal(url: journal.url)
@@ -496,7 +481,7 @@ public final class RunSession {
 
         // 2. Work copy
         start = Date()
-        RunProgress.begin("work copy")
+        beginPhase("work copy")
         let copied = try WorkCopy.create(from: layout.copyRoot, to: layout.sourceDirectory, interruptedBy: stop)
         // Clone the SPM package cache into DerivedData's default location (SourcePackages).
         // Some projects have build scripts that reference `$BUILD_DIR/../../SourcePackages`, so this is
@@ -554,7 +539,7 @@ public final class RunSession {
         // A simulator that is not booted is booted and shut down by xcodebuild for every test run: a destination that
         // is shut down is booted once, while the build runs, and shut down again when the run ends (also after an
         // interrupt or a failure). One that is booted is left as it is.
-        let destinationBoot = DestinationBoot(simctl: DestinationBoot.liveSimctl(stop))
+        let destinationBoot = DestinationBoot(simctl: DestinationBoot.liveSimctl(stop), say: recorder.print)
         defer { destinationBoot.restore() }
         if config.xcode.runner == .xcodebuild {
             destinationBoot.start(destinations: [config.xcode.destination] + config.additionalDestinations)
@@ -571,7 +556,7 @@ public final class RunSession {
             let log = logsDirectory.appendingPathComponent("build-\(buildIndex).log")
             let bundle = resultsDirectory.appendingPathComponent("build-\(buildIndex).xcresult")
             buildIndex += 1
-            RunProgress.begin("build", hint: { [swiftPM = config.xcode.runner == .swiftpm] in RunProgress.buildHint(inLog: log.path, swiftPM: swiftPM) })
+            beginPhase("build", hint: { [swiftPM = config.xcode.runner == .swiftpm] in RunProgress.buildHint(inLog: log.path, swiftPM: swiftPM) })
             progress(label)
             let outcome = try xcode.buildForTesting(resultBundle: bundle, log: log)
             try stopIfInterrupted()
@@ -776,7 +761,7 @@ public final class RunSession {
         let baselineTrace = tracesDirectory.appendingPathComponent("baseline.trace")
         let baselineLog = logsDirectory.appendingPathComponent("baseline.log")
         let baselineTestLogs = { RunProgress.testLogs(baselineLog.path, trace: self.policy.narrowsByReach ? baselineTrace.path : nil) }
-        RunProgress.begin("baseline", hint: { RunProgress.testProgress(inLogs: baselineTestLogs())?.text("so far") })
+        beginPhase("baseline", hint: { RunProgress.testProgress(inLogs: baselineTestLogs())?.text("so far") })
         progress("baseline (all mutants off, recording reached switches\(policy.narrowsByReach ? " per test" : ""))...")
         let baselineBundle = resultsDirectory.appendingPathComponent("baseline.xcresult")
         let baselineOutcome = try runXcode.testWithoutBuilding(
@@ -947,7 +932,7 @@ public final class RunSession {
         }
         if config.workers > destinations.count {
             let missing = config.workers - destinations.count
-            RunProgress.begin("workers")
+            beginPhase("workers")
             if let udid = SimulatorCheck.simulator(forDestination: config.xcode.destination, interruptedBy: stop)?.udid {
                 let removed = SimulatorWorkers.removeOrphans(interruptedBy: stop)
                 if !removed.isEmpty { progress("removed \(removed.count) worker simulators left by earlier runs: \(removed.joined(separator: ", "))") }
@@ -1124,7 +1109,7 @@ public final class RunSession {
                           settledBefore: Array(results.values)),
             workers: workers)
         let mutantPhaseStart = Date()
-        RunProgress.begin("mutants", hint: { executor.progressHint() })
+        beginPhase("mutants", hint: { executor.progressHint() })
         var executorError: Error?
         do {
             // With a time limit, a sample runs in the order of its priorities, which alternates between the files: a
@@ -1139,6 +1124,22 @@ public final class RunSession {
         }
         for (id, result) in executor.results { results[id] = result }
         pending += executor.pending
+        // As soon as every mutant has a result, before anything else: a run that dies or fails from here on leaves its
+        // workers unchecked for --resume (#474). Not after an error of the mutant phase: the mutants it left without a
+        // result are not in `pending`, and the run never reached its checks
+        if executorError == nil, pending.isEmpty, !executor.liveWorkers.isEmpty {
+            do {
+                // The warnings stateLeak of the mutant phase come back in a resume of a run that dies in its checks
+                var leaks: [RunWarning] = []
+                for warning in warnings + executor.warnings where warning.kind == "stateLeak" && !leaks.contains(warning) { leaks.append(warning) }
+                let kept = Self.keepingLogs(of: leaks, in: journal.url.deletingLastPathComponent().appendingPathComponent("stopped-logs"))
+                try journal.record(checksStarted: executor.liveWorkers.sorted(), stateLeaks: kept)
+            } catch {
+                let message = "The start of the last checks could not be written to the journal (\(journal.url.path)): \(error)."
+                progress("warning: " + message)
+                warnings.append(RunWarning(kind: "journal", message: message))
+            }
+        }
         // Every mutant that was to be run has a result, or is listed as not run. Anything else is a defect of the tool
         // and must show: a mutant that silently drops out of the report looks like a mutant that does not exist
         if executorError == nil {
@@ -1212,52 +1213,76 @@ public final class RunSession {
             progress("recheck of survivors: \(executor.recheckedSurvivors) mutants that survived the tests that reach them were run against the whole selection; detected there: \(executor.recheckedDetected)" + notRepeated)
         }
 
-        if !interrupted { try? journal.recordFinished() }
-        if interrupted {
-            warnings.append(cutShort(": \(pending.count) mutants were not run. The results so far are in this report; continue with --resume (same options, unchanged sources)."))
-        } else {
-            // Run the baseline once more at the end. If it fails, either app data (UserDefaults, DB, etc.) was carried over
-            // between mutant runs or there are flaky tests, and the results cannot be trusted
+        // The end of the required work (#474): every mutant has a result and every destination's check for state left
+        // by earlier runs reached its outcome, or the phase in which the run was stopped. The journal is marked
+        // finished only after that, so that a run stopped in its last check can be continued with --resume
+        let finalRun = ProgressValue<(log: URL, worker: Int?)?>(nil)
+        let liveWorkers = executor.liveWorkers.sorted()
+        var finalBaselineCount = 0
+        if !interrupted, !stop.isStopped, !liveWorkers.isEmpty {
             // Where the last run did not pass, the tests have just been run without mutants (and a failure there is
             // reported with the mutant that caused it): that run is the final baseline of the destination, and the
             // heartbeat says so from its start (otherwise it would still say that every mutant has a result)
-            let finalRun = ProgressValue<(log: URL, worker: Int?)?>(nil)
-            if !stop.isStopped, !executor.liveWorkers.isEmpty {
-                RunProgress.begin("final baseline", hint: {
-                    executor.settlingHint() ?? finalRun.value.flatMap { Self.finalBaselineHint(log: $0.log, worker: $0.worker) }
-                })
-            }
-            let settledWorkers = executor.settleDestinations()
-            if stop.isStopped {
-                interrupted = true
-                warnings.append(cutShort(" after the last mutant; all mutants were run, but the check for state left by earlier runs was not completed."))
-            }
-            Self.takeSettlingWarnings(executor.warnings, into: &warnings, start: warningsStart, taken: warningsTaken)
-            let unsettledWorkers = executor.liveWorkers.sorted().filter { !settledWorkers.contains($0) }
-            if !unsettledWorkers.isEmpty, !interrupted {
-                progress("final baseline (all mutants off)\(unsettledWorkers.count > 1 ? " on each of \(unsettledWorkers.count) workers" : "")...")
-            }
-            for index in executor.liveWorkers.sorted() where !settledWorkers.contains(index) && !interrupted {
+            beginPhase("final baseline", hint: {
+                executor.settlingHint() ?? finalRun.value.flatMap { Self.finalBaselineHint(log: $0.log, worker: $0.worker) }
+            })
+        }
+        let runEnd = try RunEnd.finish(
+            stopped: interrupted, pending: pending.count, workers: liveWorkers, isStopped: { stop.isStopped },
+            settle: {
+                let settled = executor.settleDestinations()
+                Self.takeSettlingWarnings(executor.warnings, into: &warnings, start: warningsStart, taken: warningsTaken)
+                // Settling may have given up a worker: it gets no final baseline
+                return (settled, executor.liveWorkers.sorted())
+            },
+            beforeFinalBaselines: { unsettled in
+                finalBaselineCount = unsettled.count
+                progress("final baseline (all mutants off)\(unsettled.count > 1 ? " on each of \(unsettled.count) workers" : "")...")
+            },
+            finalBaseline: { index in
+                // Run the baseline once more at the end. If it fails, either app data (UserDefaults, DB, etc.) was carried
+                // over between mutant runs or there are flaky tests, and the results cannot be trusted
                 let suffix = index == 0 ? "" : "-w\(index)"
                 let finalLog = logsDirectory.appendingPathComponent("baseline-final\(suffix).log")
-                finalRun.value = (finalLog, unsettledWorkers.count > 1 ? index : nil)
+                finalRun.value = (finalLog, finalBaselineCount > 1 ? index : nil)
                 let finalBundle = resultsDirectory.appendingPathComponent("baseline-final\(suffix).xcresult")
                 let finalOutcome = try workers[index].xcode.testWithoutBuilding(xctestrun: xctestrun, environment: [:], resultBundle: finalBundle,
                                                                                 log: finalLog, timeout: config.baselineTimeout)
                 durations.finalBaselineSeconds += finalOutcome.duration
+                // A run that the stop ended says nothing about state left behind, nor does a result that the stop kept
+                // from being read
+                guard !stop.isStopped else { return .stopped }
                 let finalSummary = TestSummary.load(finalBundle, interruptedBy: stop)
+                guard !stop.isStopped else { return .stopped }
                 let place = Self.finalBaselinePlace(worker: index, description: workers[index].xcode.placeDescription)
-                if stop.isStopped {
-                    interrupted = true
-                    warnings.append(cutShort(" during the final baseline; all mutants were run, but the check for state left by earlier runs was not completed."))
-                    break
-                } else if finalOutcome.status != 0 || finalOutcome.timedOut || (finalSummary?.failedTests ?? 1) > 0 {
+                if finalOutcome.status != 0 || finalOutcome.timedOut || (finalSummary?.failedTests ?? 1) > 0 {
                     let failures = finalSummary?.failures.prefix(3).map(\.test).joined(separator: ", ") ?? "unknown"
                     warnings.append(RunWarning(kind: "stateLeak", message: "The baseline failed when run again after all mutants\(place) (\(failures)). State left by earlier runs (UserDefaults, files, databases) or flaky tests may have affected the results. Log: \(finalLog.path)"))
+                    return .stateLeak
                 } else if let finalSummary, finalSummary.totalTestCount != evidence.testCount {
                     warnings.append(RunWarning(kind: "stateLeak", message: "The baseline ran \(finalSummary.totalTestCount) tests when run again after all mutants\(place); the first baseline ran \(evidence.testCount). The set of tests is not stable, so the results may not be comparable. Log: \(finalLog.path)"))
+                    return .stateLeak
                 }
-            }
+                return .passed
+            },
+            onStop: { phase in
+                switch phase {
+                case .mutants:
+                    warnings.append(cutShort(": \(pending.count) mutants were not run. The results so far are in this report; continue with --resume (same options, unchanged sources)."))
+                case .settlingDestinations:
+                    warnings.append(cutShort(" after the last mutant; all mutants were run, but the check for state left by earlier runs was not completed. --resume cannot complete it: run again without --resume for results that a gate can confirm."))
+                case .finalBaseline:
+                    warnings.append(cutShort(" during the final baseline; all mutants were run, but the check for state left by earlier runs was not completed. --resume cannot complete it: run again without --resume for results that a gate can confirm."))
+                }
+            })
+        interrupted = runEnd.interrupted
+        stoppedCheck = runEnd.stoppedCheck
+        // The logs that the warnings stateLeak name are moved away by the next run: a copy next to the journal stays
+        let leaks = runEnd.stoppedCheck == nil ? [] : Self.keepingLogs(of: warnings.filter { $0.kind == "stateLeak" },
+                                                                         in: journal.url.deletingLastPathComponent().appendingPathComponent("stopped-logs"))
+        if let message = Self.recordEnd(runEnd, in: journal, stateLeaks: leaks) {
+            progress("warning: " + message)
+            warnings.append(RunWarning(kind: "journal", message: message))
         }
 
         // Infection (--record-infection): with every verdict made and the final baseline done, the tests that reach the
@@ -1283,7 +1308,7 @@ public final class RunSession {
             // is made of other commands
             let witnessTrace = tracesDirectory.appendingPathComponent("infection.trace")
             var tracesTests = policy.narrowsByReach && infectionXcode.options.runner != .swiftpm
-            RunProgress.begin("infection", hint: {
+            beginPhase("infection", hint: {
                 RunProgress.testProgress(inLogs: RunProgress.testLogs(infectionLog.path, trace: tracesTests ? witnessTrace.path : nil))?.text("so far")
             })
             progress("infection: running \(whole ? "the selected tests" : "the \(suites.count) suites that reach them") once more without mutants, comparing the mutated values of \(observedSurvivors.count) Survived...")
@@ -1394,8 +1419,10 @@ public final class RunSession {
         }
 
         // Keep what this run killed for later runs (--reuse). A run whose final baseline failed, or did not take place
-        // because the run was interrupted, is not a source of results
-        if config.reuse, let state = reuseState, !reuseEnvironment.isEmpty, !interrupted, !warnings.contains(where: { $0.kind == "stateLeak" }) {
+        // because the run was interrupted, is not a source of results, nor one that continued a run whose check cannot
+        // be repeated
+        if config.reuse, let state = reuseState, !reuseEnvironment.isEmpty, runEnd.allowsReuse, checksNotRepeated.isEmpty,
+           !warnings.contains(where: { $0.kind == "stateLeak" }) {
             let store = Reuse.updated(reuseStore, environment: reuseEnvironment, state: state, results: selected.compactMap { results[$0.id] },
                                       declarations: reuseDeclarations, commit: commit.flatMap { $0.dirty ? nil : $0.sha },
                                       confirmation: config.confirmKills)
@@ -1792,6 +1819,59 @@ public final class RunSession {
     static func finalBaselineHint(log: URL, worker: Int?) -> String? {
         let parts = [worker.map { "on worker \($0 + 1)" }, RunProgress.testProgress(inLogs: RunProgress.testLogs(log.path))?.text("so far")].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+
+    /// Writes how the run's required work ended into the journal: finished only when it completed, and the workers whose
+    /// check has no outcome when it was stopped after its last mutant. Returns why the journal could not be written, if
+    /// it could not: a run whose journal does not say that it finished is offered to --resume, which repeats its checks.
+    static func recordEnd(_ end: RunEnd, in journal: Journal, stateLeaks: [RunWarning] = []) -> String? {
+        do {
+            if end.writesFinished {
+                try journal.recordFinished()
+            } else if let phase = end.stoppedCheck {
+                try journal.record(stoppedCheck: .init(phase: phase, workers: end.uncheckedWorkers, stateLeaks: stateLeaks.isEmpty ? nil : stateLeaks))
+            }
+            return nil
+        } catch {
+            return "The end of the run could not be written to the journal (\(journal.url.path)): \(error). --resume may still offer to continue this run; it would report the checks as not repeated."
+        }
+    }
+
+    /// Warnings whose `Log: <path>` names a file are given a copy of it in `directory` (named after the run's time and
+    /// the file), and the message names the copy: the next run moves `logs/` away and writes its own logs there. A
+    /// message can name several logs (a warning stateLeak that grew); each path is the longest text after `Log: ` that
+    /// names a file (a path may hold spaces, and a sentence may follow it).
+    static func keepingLogs(of warnings: [RunWarning], in directory: URL, stamp: String = String(Int(Date().timeIntervalSince1970))) -> [RunWarning] {
+        warnings.map { warning in
+            var message = warning.message
+            var searchFrom = message.startIndex
+            while let marker = message.range(of: "Log: ", range: searchFrom..<message.endIndex) {
+                let rest = message[marker.upperBound...]
+                let ends = rest.indices.filter { rest[$0] == " " } + [rest.endIndex]
+                var isDirectory: ObjCBool = false
+                guard let end = ends.reversed().first(where: {
+                    FileManager.default.fileExists(atPath: String(rest[..<$0]), isDirectory: &isDirectory) && !isDirectory.boolValue
+                }) else { searchFrom = marker.upperBound; continue }
+                let path = String(rest[..<end])
+                let copy = directory.appendingPathComponent("\(stamp)-\(URL(fileURLWithPath: path).lastPathComponent)")
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try? FileManager.default.removeItem(at: copy)
+                guard (try? FileManager.default.copyItem(atPath: path, toPath: copy.path)) != nil else { searchFrom = end; continue }
+                let replacement = copy.path + " (a copy kept for --resume)"
+                let offset = message.distance(from: message.startIndex, to: marker.upperBound) + replacement.count
+                message.replaceSubrange(marker.upperBound..<end, with: replacement)
+                searchFrom = message.index(message.startIndex, offsetBy: offset)
+            }
+            var kept = warning
+            kept.message = message
+            return kept
+        }
+    }
+
+    /// The checks of the earlier run that `--resume` continues that cannot be repeated, by worker as the warnings of the
+    /// final baseline name them (`RunEnd.checksNotRepeatable`).
+    static func checksNotRepeated(_ stopped: [JournalLine.StoppedCheck]) -> [String] {
+        RunEnd.checksNotRepeatable(recorded: stopped.map(\.workers)).map { "worker \($0 + 1)" }
     }
 
     /// Where the final baseline ran, for its warnings: nothing for the first worker, which is the run's destination.

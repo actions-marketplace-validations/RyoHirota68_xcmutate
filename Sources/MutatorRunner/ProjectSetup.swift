@@ -158,6 +158,29 @@ public enum ProjectSetup {
         "--prepare \(GitOwnership.shellQuoted(command))"
     }
 
+    /// What a `run` or `plan` that init suggests needs besides the profile, to read the file init wrote or would write
+    /// and to prepare the copy as init did: `--root` when the root is not the current directory, `--config` when a run
+    /// at the root would not find that file by itself (another name or place, or another config file beside it), and
+    /// the `--prepare` command given to init. Empty or starting with a space.
+    static func suggestedArguments(_ options: Options) -> String {
+        let found = (try? ConfigFile.locate(root: options.root)).map { CanonicalPath.of($0) }
+        let config = found == CanonicalPath.of(options.configFile) ? [] : [configArgument(options)]
+        return (rootArgument(options) + config + (options.prepare.map { [prepareArguments($0)] } ?? [])).map { " " + $0 }.joined()
+    }
+
+    /// `--root` when the root is not the one that a command started in `cwd` takes without it: the top of the git
+    /// repository that `cwd` is in, else `cwd`.
+    private static func rootArgument(_ options: Options) -> [String] {
+        let top = (try? Subprocess.capture(["/usr/bin/git", "-C", options.cwd.path, "rev-parse", "--show-toplevel"], timeout: 60, interruptedBy: options.stop))
+            .flatMap { $0.status == 0 ? $0.output.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty : nil }
+        let implied = top.map { URL(fileURLWithPath: $0) } ?? options.cwd
+        return CanonicalPath.of(options.root) == CanonicalPath.of(implied) ? [] : ["--root \(GitOwnership.shellQuoted(options.root.path))"]
+    }
+
+    private static func configArgument(_ options: Options) -> String {
+        "--config \(GitOwnership.shellQuoted(options.configFile.path))"
+    }
+
     /// What one trial run on the sample gave.
     public struct Trial: Sendable, Equatable {
         public var exitCode: Int32
@@ -317,7 +340,11 @@ public enum ProjectSetup {
         }
         if let branch = facts.defaultBranch {
             pr["since"] = branch
-            prWhy["since"] = "the lines changed since the default branch"
+            prWhy["since"] = "the lines changed since the default branch; for a pull request with another base, give --since <base> to run"
+        } else {
+            // Not left out: without `since` the profile would mutate every file. null asks for the base instead
+            pr["since"] = NSNull()
+            prWhy["since"] = "no default branch was found (no origin/HEAD, origin/main, origin/master, main or master), so `run --profile pr` and `plan --profile pr` stop and ask for --since <branch the change merges into> instead of mutating every file. Write that branch here in place of null (origin/develop, say); preview the first run with `\(ToolInfo.name) plan --profile pr --since <branch>`"
         }
         if shared {
             pr["sharedProcess"] = "auto"
@@ -413,7 +440,7 @@ public enum ProjectSetup {
         guard let each = trial.secondsPerMutant else { return "no estimate: the trial gave no time per mutant" }
         let share = trial.mutants > 0 ? Double(trial.executed) / Double(trial.mutants) : 1
         let fixed = plain.baselineSeconds + (trial.finalBaselineSeconds > 0 ? trial.finalBaselineSeconds : plain.baselineSeconds) + (fast != nil ? trial.startupSeconds : 0)
-        let seconds = fixed + each * Double(mutants) * share
+        let seconds = RunTimeEstimate.seconds(fixed: fixed, perMutant: each, mutants: mutants, executedShare: share)
         let minutes = Int(seconds / 60 + 0.5)
         let span = seconds < 60 ? "under a minute" : "roughly \(minutes) minute\(minutes == 1 ? "" : "s")"
         return String(format: "a pull request with %d mutants: %@ after the build (measured in %@. In it %d of %d mutants were run, %.1f s each; %.0f s do not depend on the number of mutants: the baseline, the final baseline%@)",
@@ -600,6 +627,15 @@ public enum ProjectSetup {
         return old.merging(own) { $1 }.filter { !$0.key.hasPrefix("_") && !($0.value is NSNull) }
     }
 
+    /// The file's values with a profile that is null read as an empty one, as `RunProfile` reads it: a profile with
+    /// nothing but reasons (pr on Linux without a default branch) is a key followed only by comments, so that a key
+    /// added or uncommented under it is a block of that profile.
+    static func emptyProfiles(_ value: Any) -> Any {
+        guard var top = value as? [String: Any], let profiles = top["profiles"] as? [String: Any] else { return value }
+        top["profiles"] = profiles.mapValues { $0 is NSNull ? [String: Any]() : $0 }
+        return top
+    }
+
     /// The output for the recommendation. A `.json` target is written as JSON, as before. Otherwise YAML: into the
     /// YAML file that is there (keeping its other keys and comments), or into a new file; the settings of `legacy` (the
     /// JSON file of an earlier version) that the YAML file does not have are carried over, its explanations as
@@ -618,11 +654,11 @@ public enum ProjectSetup {
             .merging(["run": withoutExplanations(recommendation.run), "profiles": withoutExplanations(recommendation.profiles)]) { $1 }
         let existingText = existing == nil ? nil : try String(contentsOf: target, encoding: .utf8)
         var output = Output(file: target, text: yamlDocument(recommendation, existingText: existingText, carried: carried, notes: notes), replaces: legacy)
-        if let read = try? ConfigFile.yamlValue(output.text), sameValue(read, expected) { return output }
+        if let read = try? ConfigFile.yamlValue(output.text), sameValue(Self.emptyProfiles(read), expected) { return output }
         // A file that cannot be edited by lines (flow style, for one): written anew from its values
         output.text = yamlDocument(recommendation, existingText: nil, carried: own.merging(carried) { $1 }, notes: notes)
         output.commentsLost = existingText != nil
-        guard let read = try? ConfigFile.yamlValue(output.text), sameValue(read, expected) else {
+        guard let read = try? ConfigFile.yamlValue(output.text), sameValue(Self.emptyProfiles(read), expected) else {
             throw Failure("the file that init would write to \(target.path) does not read back as the values it is meant to hold; nothing was written")
         }
         return output
@@ -1411,8 +1447,44 @@ public enum ProjectSetup {
         if ((try? FileManager.default.contentsOfDirectory(atPath: work.path)) ?? []).isEmpty { try? FileManager.default.removeItem(at: work) }
     }
 
-    /// Runs `init`. Returns the exit code: 0 written (or shown with --dry-run), 1 the file exists and differs (shown;
-    /// --force writes), 2 the project could not be tried.
+    /// Why init would write nothing, said before anything is built or tried, or nil: the config file already has run
+    /// options, or the JSON file of an earlier version is there (both need --force). A second setup of a project that
+    /// is set up so costs no trials; `--dry-run` still measures and shows what would be written, `--force` replaces.
+    /// A file that cannot be read is left to the discovery, which names the error.
+    public static func refusalBeforeTrials(_ options: Options) -> [String]? {
+        guard !options.force, !options.dryRun else { return nil }
+        let documentation = "The keys: \(ConfigFile.runOptionsDocumentation)"
+        let target = options.configFile
+        // A file that does not parse is not refused here: the discovery reads it and names the error
+        guard (try? ConfigFile.object(at: target)) != nil || !FileManager.default.fileExists(atPath: target.path) else { return nil }
+        if let old = options.legacyConfig, ConfigFile.format(of: target) == .yaml {
+            guard let legacy = try? ConfigFile.object(at: old) else { return nil }
+            let moved = legacy.keys.filter { $0 != "run" && $0 != "profiles" && !$0.hasPrefix("_") }.sorted()
+            let profiles = (legacy["profiles"] as? [String: Any])?.keys.sorted() ?? []
+            let replaced = (legacy["run"] != nil ? ["run"] : []) + (profiles.isEmpty ? [] : ["profiles \(profiles.joined(separator: ", "))"])
+            return [
+                "\(old.path) is the config file of versions up to 0.14. init would write \(target.lastPathComponent) instead, with its settings (\(moved.joined(separator: ", ").nonEmpty ?? "none")) carried over\(replaced.isEmpty ? "" : "; its run options (\(replaced.joined(separator: "; "))) would be replaced by those of init"), and remove \(old.lastPathComponent), so that there is one config file. It does that only with --force. Nothing was built, tried or written.",
+                "To write it: the same init command with --force, which runs the trials once (\(old.lastPathComponent) is removed then; git still has it). init --dry-run runs the same trials and only prints the file, so running it before --force measures twice. To keep the JSON file: the same init command with --config \(GitOwnership.shellQuoted(old.path)). \(documentation)",
+            ]
+        }
+        guard let existing = try? ConfigFile.object(at: target), existing["run"] != nil || existing["profiles"] != nil else { return nil }
+        let profiles = (existing["profiles"] as? [String: Any])?.keys.sorted() ?? []
+        let held = (existing["run"] != nil ? ["run"] : []) + (profiles.isEmpty ? [] : ["profiles \(profiles.joined(separator: ", "))"])
+        let pr = (existing["profiles"] as? [String: Any])?["pr"] as? [String: Any]
+        let check = profiles.contains("pr")
+            ? (!(pr?["since"] is String)
+                ? "To check what the profile pr selects, without building: \(ToolInfo.name) plan --profile pr --since <base of the pull request>\(suggestedArguments(options)) (the profile has no base). "
+                : "To check what the profile pr selects, without building: \(ToolInfo.name) plan --profile pr\(suggestedArguments(options)) (add --since <base> when the pull request's base is not the profile's). ")
+            : ""
+        return [
+            "\(target.path) already has run options (\(held.joined(separator: "; "))), so init built, tried and wrote nothing.",
+            "\(check)To measure again and replace them: copy the file aside to compare with it, then the same init command with --force (the other keys of the file\(ConfigFile.format(of: target) == .yaml ? " and its comments" : "") are kept). init --dry-run runs the same trials and only prints the file, so running it before --force measures twice. \(documentation)",
+        ]
+    }
+
+    /// Runs `init`. Returns the exit code: 0 written (or shown with --dry-run), 1 nothing written: the file already has
+    /// run options, or the JSON file of an earlier version is there (said before the trials; --force writes), 2 the
+    /// project could not be tried.
     public static func perform(_ options: Options, say: (String) -> Void) throws -> Int32 {
         let started = Date()
         let runner = runner(options)
@@ -1426,6 +1498,10 @@ public enum ProjectSetup {
         }
         if runner == .swiftpm, let refusal = swiftPMRefusal(options, onLinux: onLinux) {
             throw Failure(phase: "discovery", refusal)
+        }
+        if let refusal = refusalBeforeTrials(options) {
+            for line in refusal { say(line) }
+            return 1
         }
         if let workDir = options.workDir,
            let refusal = WorkDirectoryGuard.refusal(directory: resolved(workDir, options), root: options.root, copyRoot: nil,
@@ -1701,8 +1777,14 @@ public enum ProjectSetup {
                 say("removed \(old.path): its settings are in \(output.file.lastPathComponent) now")
             }
             if output.commentsLost { say("the comments of \(output.file.lastPathComponent) could not be kept: it was written anew from its values") }
-            let prepare = options.prepare.map { " " + Self.prepareArguments($0) } ?? ""
-            say("written: \(output.file.path). Run: \(ToolInfo.name) run --profile pr\(prepare) (or --profile nightly\(prepare)). \(documentation)")
+            let arguments = Self.suggestedArguments(options)
+            if facts.defaultBranch == nil {
+                // The profile asks for the base (`since: null`): the first command names it, and the file can keep it
+                say("written: \(output.file.path). No default branch was found, so the pr profile has since: null and asks for the branch that a change merges into. Preview the first run with: \(ToolInfo.name) plan --profile pr --since <branch>\(arguments); then run it with the same --since, or write the branch into profiles.pr.since. For a nightly run: \(ToolInfo.name) run --profile nightly\(arguments). \(documentation)")
+            } else {
+                let since = recommendation.profiles["pr"]?["since"] as? String ?? ""
+                say("written: \(output.file.path). Run: \(ToolInfo.name) run --profile pr\(arguments) (or --profile nightly\(arguments)); the profile pr compares with \(since); for a pull request with another base, add --since <base>. To check what it selects first, without building: \(ToolInfo.name) plan --profile pr\(arguments). \(documentation)")
+            }
             return 0
         } catch {
             sayTimings()

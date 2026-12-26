@@ -448,6 +448,42 @@ extension CommandLineTests {
         }
     }
 
+    /// A profile with `since: null` (what init writes without a default branch) asks for the base: `run` stops with
+    /// usage error 64 before it writes a progress file or a work directory, and `plan` asks one question and offers no
+    /// command, from a process that knows nothing of the setup. A base, files or `--only` answer it.
+    @Test(.enabled(if: available)) func aProfileThatAsksForABaseStopsWithoutOne() throws {
+        try withRepository { directory in
+            try "run:\n  package: .\n  runner: swiftpm\nprofiles:\n  pr:\n    since: null\n".write(to: directory.appendingPathComponent("xcmutate.yml"), atomically: true, encoding: .utf8)
+            let refused = try run(["run", "--profile", "pr", "--progress-file", "progress.json", "--work-dir", "work"], in: directory)
+            #expect(refused.status == 64, "\(refused.output)")
+            #expect(refused.output.contains("`since` of `profiles.pr` in xcmutate.yml is null"))
+            #expect(refused.output.contains("run --profile pr --since origin/<branch>"))
+            for left in ["progress.json", "work", ".build"] {
+                #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(left).path), "\(left)")
+            }
+            let plan = try run(["plan", "--profile", "pr", "--format", "json"], in: directory)
+            #expect(plan.status == 3, "\(plan.output)")
+            let document = try #require(try JSONSerialization.jsonObject(with: Data(plan.output.utf8)) as? [String: Any])
+            #expect(document["status"] as? String == "needsInput")
+            let questions = try #require(document["questions"] as? [[String: Any]])
+            #expect(questions.map { $0["kind"] as? String } == ["base"])
+            #expect((questions.first?["question"] as? String)?.contains("plan --profile pr --since origin/<branch>") == true)
+            #expect(document["run"] == nil || document["run"] is NSNull)
+            // With a base, the plan goes on to the files (none changed since HEAD: nothing to run, not every file)
+            let based = try run(["plan", "--profile", "pr", "--since", "HEAD", "--format", "json"], in: directory)
+            let basedDocument = try #require(try JSONSerialization.jsonObject(with: Data(based.output.utf8)) as? [String: Any])
+            #expect(basedDocument["status"] as? String == "noCandidates", "\(based.output)")
+            #expect((basedDocument["mutants"] as? [String: Any])?["selected"] as? Int == 0)
+            // Files or --only choose the mutants themselves: the run goes on to its other checks (here the
+            // destination that a package with the xcodebuild runner needs)
+            try "run:\n  package: .\nprofiles:\n  pr:\n    since: null\n".write(to: directory.appendingPathComponent("xcmutate.yml"), atomically: true, encoding: .utf8)
+            for extra in [["Sources/A.swift"], ["--only", "Sources/A.swift::keep(_:)::boundary::0"]] {
+                let other = try run(["run", "--profile", "pr"] + extra, in: directory)
+                #expect(other.status == 64 && !other.output.contains("is null"), "\(extra): \(other.output)")
+            }
+        }
+    }
+
     /// Every key of the config file's run options stands for an option that `run` has (`RunProfile.keys` is the one
     /// table that ties them together), and a file's value reaches the run unless the command line sets it.
     @Test(.enabled(if: available)) func everyRunOptionOfTheConfigFileIsAnOptionOfRun() throws {
@@ -841,6 +877,52 @@ extension CommandLineTests {
                 #expect(result.status == ExitCodes.infrastructure, "\(name): \(result.output)")
                 #expect(result.output.contains("merge: "), "\(name): \(result.output)")
                 #expect(result.output.contains(message), "\(name): \(result.output)")
+            }
+        }
+    }
+
+    /// `merge` of generated JSON reports (#475): a shard that was interrupted and one that reached its time limit make
+    /// a partial report and exit 130, with a gate and without, in either order; two shards that reached their time
+    /// limit end like one run that did (no gate: 0; a gate that cannot be confirmed: 7).
+    @Test(.enabled(if: Self.available)) func mergeKeepsAnInterruptOverATimeLimit() throws {
+        try withTemporaryDirectory("xcmutate-cli") { directory in
+            let first = ShardTests.keys.filter { ShardAssignment.share(of: $0, count: 2) == 0 }.prefix(1)
+            let second = ShardTests.keys.filter { ShardAssignment.share(of: $0, count: 2) == 1 }.prefix(1)
+            func write(_ name: String, _ report: RunReport) throws -> String {
+                let url = directory.appendingPathComponent(name)
+                try JSONEncoder().encode(JSONReport(report: report)).write(to: url)
+                return url.path
+            }
+            let signal = try write("signal.json", ShardTests.shard(1, of: 2, pending: Set(first), end: .signal))
+            let deadline = try write("deadline.json", ShardTests.shard(2, of: 2, pending: Set(second), end: .timeLimit))
+            let deadline1 = try write("deadline-1.json", ShardTests.shard(1, of: 2, pending: Set(first), end: .timeLimit))
+            for (inputs, gate, status) in [([signal, deadline], [String](), ExitCodes.interrupted), ([deadline, signal], [], ExitCodes.interrupted),
+                                           ([signal, deadline], ["--fail-on-survived"], ExitCodes.interrupted),
+                                           ([deadline, signal], ["--fail-under", "50"], ExitCodes.interrupted),
+                                           ([deadline1, deadline], [], 0), ([deadline1, deadline], ["--fail-on-survived"], ExitCodes.incomplete)] {
+                let output = directory.appendingPathComponent("merged.json")
+                let agentOutput = directory.appendingPathComponent("agent.json")
+                for url in [output, agentOutput] { try? FileManager.default.removeItem(at: url) }
+                let result = try run(["merge"] + inputs + gate + ["--report", "json:\(output.path)", "--report", "agent:\(agentOutput.path)"], in: directory)
+                #expect(result.status == status, "\(inputs) \(gate): \(result.output)")
+                let data = try #require(FileManager.default.contents(atPath: output.path), "\(inputs) \(gate): no report")
+                let merged = try JSONDecoder().decode(RunReport.self, from: data)
+                #expect(merged.interrupted)
+                #expect(Set(merged.pendingKeys) == Set(first + second))
+                #expect(merged.results.count == ShardTests.keys.count - 2)
+                let agentData = try #require(FileManager.default.contents(atPath: agentOutput.path), "\(inputs) \(gate): no agent report")
+                let agent = try #require(try JSONSerialization.jsonObject(with: agentData) as? [String: Any])
+                let reasons = agent["incompleteReasons"] as? [String] ?? []
+                if status == ExitCodes.interrupted {
+                    #expect(merged.timeLimitReached == nil)
+                    #expect(merged.warnings.contains { $0.kind == "shardStopped" && $0.message.hasPrefix("Shard 2 of 2 reached its time limit") })
+                    #expect(reasons.contains("interrupted") && !reasons.contains("timeLimit"), "\(reasons)")
+                    #expect(result.output.contains("interrupted"), "\(result.output)")
+                } else {
+                    #expect(reasons.contains("timeLimit") && !reasons.contains("interrupted"), "\(reasons)")
+                    #expect(merged.timeLimitReached == true)
+                    #expect(!merged.warnings.contains { $0.kind == "shardStopped" })
+                }
             }
         }
     }

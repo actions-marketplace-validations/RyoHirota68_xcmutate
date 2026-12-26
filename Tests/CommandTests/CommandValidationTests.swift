@@ -1,5 +1,7 @@
 import ArgumentParser
+import Foundation
 import MutatorCore
+import MutatorRunner
 @testable import xcmutate
 import Testing
 
@@ -28,6 +30,52 @@ import Testing
         #expect(XCMutate.rewrittenArguments(["run", "--shared-process"]) == ["run", "--shared-process"])
         // After `--`, nothing is rewritten
         #expect(XCMutate.rewrittenArguments(["run", "--", "--shared-process", "off"]) == ["run", "--", "--shared-process", "off"])
+    }
+
+    /// `since: null` in the config file asks for a base; `--since`, files, `--only` and `--retry-unresolved` each answer it.
+    @Test func aRunWhoseFileAsksForABaseNeedsOneOrItsOwnSelection() {
+        var asking = RunProfile.Expansion()
+        asking.requiredBase = "profile pr"
+        asking.profile = "pr"
+        func missing(since: String? = nil, files: [String] = [], only: [String] = [], retry: String? = nil, _ expansion: RunProfile.Expansion) -> String? {
+            Run.missingBase(since: since, files: files, only: only, retryUnresolved: retry, expansion: expansion)
+        }
+        #expect(missing(asking) == RunProfile.requiredBaseMessage(asking, command: "run"))
+        #expect(missing(asking)?.contains("nothing was run") == true)
+        #expect(missing(since: "origin/main", asking) == nil)
+        #expect(missing(files: ["A.swift"], asking) == nil)
+        #expect(missing(only: ["A.swift::f()::boundary::0"], asking) == nil)
+        #expect(missing(retry: "report.json", asking) == nil)
+        // A file that does not ask for a base: nothing to say
+        #expect(missing(RunProfile.Expansion()) == nil)
+    }
+
+    /// The refusal comes from the parse of the command line, with the config file read: `validate` runs inside the
+    /// parser, before the file's options are known, so a check there would never see `since: null`.
+    @Test func parsingARunRefusesItWhenItsFileAsksForABase() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("xcmutate-required-base-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try "run:\n  package: .\n  runner: swiftpm\n  scheme: Lib\nprofiles:\n  pr: {since: null}\n"
+            .write(to: root.appendingPathComponent("xcmutate.yml"), atomically: true, encoding: .utf8)
+        func refusal(_ arguments: [String]) -> String? {
+            do {
+                _ = try XCMutate.parse(["run", "--root", root.path] + arguments)
+                return nil
+            } catch let error as ValidationError {
+                return error.message
+            } catch {
+                return "\(error)"
+            }
+        }
+        let refused = try #require(refusal(["--profile", "pr"]))
+        #expect(refused.contains("nothing was run") && refused.contains("profile pr"))
+        #expect(refusal(["--profile", "pr", "--since", "origin/main"]) == nil)
+        #expect(refusal(["--profile", "pr", "--", "A.swift"]) == nil)
+        #expect(refusal(["--profile", "pr", "--only", "A.swift::f()::boundary::0"]) == nil)
+        #expect(refusal(["--profile", "pr", "--retry-unresolved", "report.json"]) == nil)
+        // Without the profile the file asks for nothing
+        #expect(refusal([]) == nil)
     }
 
     @Test func agentGuideTakesUserAndForceOnlyWithATarget() {
@@ -212,5 +260,107 @@ import Testing
     func runAccepts(_ options: [String]) {
         let package = ["run", "--package", ".", "--scheme", "S", "--destination", "platform=macOS"]
         #expect(refusal(package + options) == nil, "\(options): \(refusal(package + options) ?? "")")
+    }
+    /// Each parse has its own invocation: two profiles, a run without one, a plan, a parse that fails and the run
+    /// that a plan checks share no option, warning, default or argument, in one process (#478). Each root has its own
+    /// config file, given with --root, so that nothing depends on the current directory.
+    @Test func everyParseKeepsItsOwnInvocation() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("xcmutate-invocation-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        do {
+            let first = parent.appendingPathComponent("first"), second = parent.appendingPathComponent("second")
+            for directory in [first, second] { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+            try "run:\n  package: .\n  runner: swiftpm\n  scheme: Lib\n  since: HEAD\n  schema: typo\nprofiles:\n  pr: {maxMutants: 5}\n"
+                .write(to: first.appendingPathComponent("xcmutate.yml"), atomically: true, encoding: .utf8)
+            try "profiles:\n  nightly: {package: ., runner: swiftpm, scheme: Lib, timeLimit: 3h}\n"
+                .write(to: second.appendingPathComponent("xcmutate.yml"), atomically: true, encoding: .utf8)
+
+            let pr = try #require(try XCMutate.parse(["run", "--root", first.path, "--profile", "pr", "--", "--since=Example.swift", "with space.swift"]) as? Run)
+            let nightly = try #require(try XCMutate.parse(["run", "--root", second.path, "--profile", "nightly", "--since", "main"]) as? Run)
+            let plain = try #require(try XCMutate.parse(["run", "--root", second.path, "--package", ".", "--runner", "swiftpm"]) as? Run)
+            #expect(throws: (any Error).self) { try XCMutate.parse(["run", "--root", first.path, "--profile", "missing"]) }
+            let plan = try #require(try XCMutate.parse(["plan", "--root", first.path, "--json", "--", "--since=Example.swift"]) as? Plan)
+
+            // The profile's values, the files after `--` byte for byte, and the file's base
+            #expect(pr.target.since == "HEAD" && pr.limits.maxMutants == 5 && pr.target.files == ["--since=Example.swift", "with space.swift"])
+            #expect(pr.invocation.expansion.profile == "pr" && pr.invocation.expansion.overridden.isEmpty)
+            #expect(pr.invocation.expansion.warnings.count == 1 && pr.invocation.expansion.warnings[0].contains("`schema`"))
+            #expect(pr.invocation.typed == ["--root", first.path, "--profile", "pr", "--", "--since=Example.swift", "with space.swift"])
+            #expect(nightly.target.since == "main" && nightly.limits.maxMutants == nil && nightly.limits.timeLimit == "3h")
+            #expect(nightly.invocation.expansion.profile == "nightly" && nightly.invocation.expansion.warnings.isEmpty)
+            #expect(nightly.invocation.expansion.sources == ["package": "profile nightly", "runner": "profile nightly", "scheme": "profile nightly", "timeLimit": "profile nightly"])
+            // The second file has no `run` object: nothing of it is used without its profile
+            #expect(plain.invocation.expansion.arguments.isEmpty && plain.invocation.expansion.sources.isEmpty && plain.invocation.expansion.profile == nil)
+            #expect(plan.invocation.typed == ["--root", first.path, "--json", "--", "--since=Example.swift"] && plan.invocation.expansion.values["since"] == "HEAD")
+
+            // The record of each run is made from its own invocation, after the others were parsed: a value of the
+            // file's `run` object is left out of the command that reproduces the run, one of a profile is written out
+            let reproduction = { (run: Run, root: URL) in run.reproduction(cwd: root, rootURL: root).projectArguments }
+            #expect(!reproduction(pr, first).contains("--scheme"))
+            #expect(reproduction(nightly, second).contains("--scheme"))
+            #expect(reproduction(plain, second) == ["--package", ".", "--runner", "swiftpm"])
+        }
+    }
+
+    /// The options that find the config file are read in both spellings (`--root dir` and `--root=dir`), and an
+    /// option left without its value at the end of the options is no value at all (the parser then reports it).
+    @Test func theConfigOptionsAreReadInBothSpellingsAndWithoutAValue() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("xcmutate-prepare-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try "profiles:\n  pr: {package: ., runner: swiftpm, scheme: Lib, maxMutants: 5}\n"
+            .write(to: root.appendingPathComponent("xcmutate.yml"), atomically: true, encoding: .utf8)
+
+        let joined = try XCMutate.prepare(["run", "--root=\(root.path)", "--profile=pr"])
+        #expect(joined.expansion.profile == "pr" && joined.expansion.values["maxMutants"] == "5")
+        // `--profile` last: no profile is chosen, and nothing is read past the options
+        let bare = try XCMutate.prepare(["plan", "--root", root.path, "--profile"])
+        #expect(bare.expansion.profile == nil && bare.expansion.arguments.isEmpty)
+        let beforeFiles = try XCMutate.prepare(["plan", "--root", root.path, "--profile", "--", "pr"])
+        #expect(beforeFiles.expansion.profile == nil)
+        #expect(throws: (any Error).self) { try XCMutate.parse(["plan", "--root", root.path, "--profile"]) }
+    }
+
+    /// The platform that `#if` is evaluated for, as plan and run read it (#476): the first destination, a shorthand
+    /// expanded, swiftpm's default, and a simulator by id from the list of simulators, which is read only for an id.
+    @Test func plansAndRunsEvaluateIfConfigForTheSameDestination() throws {
+        let udid = "AAAAAAAA-0000-0000-0000-000000000001"
+        let devices = Data("""
+            {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-2": [{"udid": "\(udid)", "name": "iPhone", "state": "Shutdown", "isAvailable": true}]}}
+            """.utf8)
+        func platform(_ arguments: [String], devices: Data? = devices) throws -> (ProjectOptions.ConditionalPlatform, read: Bool) {
+            let options = try ProjectOptions.parse(arguments)
+            var read = false
+            let result = options.conditionalCompilationPlatform { read = true; return devices }
+            return (result, read)
+        }
+        let iOS = try #require(TargetPlatform(destinationPlatform: "iOS Simulator"))
+        let macOS = try #require(TargetPlatform(destinationPlatform: "macOS"))
+        for arguments in [["--destination", "macOS"], ["--destination", "MacOS"], ["--destination", "platform=macOS"],
+                          ["--runner", "swiftpm"], ["--runner", "swiftpm", "--destination", "macOS"]] {
+            let (result, read) = try platform(arguments)
+            #expect(result == .known(macOS) && !read, "\(arguments)")
+        }
+        for destination in [udid, "id=\(udid)", udid.lowercased()] {
+            #expect(try platform(["--destination", destination]).0 == .known(iOS), "\(destination)")
+            // Several destinations: the first one, which the build and the baseline use
+            #expect(try platform(["--destination", destination, "--destination", "platform=macOS"]).0 == .known(iOS))
+        }
+        #expect(try platform(["--destination", "platform=macOS", "--destination", udid]) == (.known(macOS), false))
+        // Not known: an id that is no simulator here, or no list of simulators; a value that names no platform
+        let other = "AAAAAAAA-0000-0000-0000-000000000002"
+        #expect(try platform(["--destination", other]).0 == .unknown(destination: "id=\(other)", simulatorsRead: true))
+        #expect(try platform(["--destination", udid], devices: nil).0 == .unknown(destination: "id=\(udid)", simulatorsRead: false))
+        #expect(try platform(["--destination", "iPhone"]) == (.unknown(destination: "iPhone", simulatorsRead: true), false))
+        #expect(try platform([]) == (.noDestination, false))
+        // The runner that plan chose (swiftpm on Linux, where there is no xcodebuild) gives its default destination
+        let none = try ProjectOptions.parse([])
+        #expect(none.conditionalCompilationPlatform(runner: .swiftpm) { nil } == .known(macOS))
+        #expect(none.conditionalCompilationPlatform(runner: .xcodebuild) { nil } == .noDestination)
+        #expect(try platform(["--destination", "platform=macOS"]).0.platform == macOS)
+        #expect(try platform([]).0.platform == nil)
+        // The run takes the same destinations
+        let run = try #require(try XCMutate.parseAsRoot(["run", "--package", ".", "--runner", "swiftpm", "--destination", "MACOS"]) as? Run)
+        #expect(run.destination == ["platform=macOS"] && run.destination == run.projectOptions.effectiveDestinations)
     }
 }

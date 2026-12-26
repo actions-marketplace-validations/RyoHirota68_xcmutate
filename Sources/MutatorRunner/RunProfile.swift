@@ -92,10 +92,16 @@ public enum RunProfile {
     /// to use when neither the command line nor the config file names one. Not a public option.
     public static let actionDefaultDestinationVariable = ToolNaming.environmentPrefix + "ACTION_DEFAULT_DESTINATION"
 
+    /// The options of a command line: the arguments before the first standalone `--`. What follows it are files,
+    /// whatever they are named (`--since=Example.swift`), and never replace a value of the file.
+    public static func optionTokens<C: Collection<String>>(_ arguments: C) -> C.SubSequence {
+        arguments.prefix { $0 != "--" }
+    }
+
     /// `expansion` with the Action's default destination added, when the command line `given` and the file name none.
     public static func withActionDefaultDestination(_ expansion: Expansion, given: [String], environment: [String: String]) -> Expansion {
         guard let value = environment[actionDefaultDestinationVariable], !value.isEmpty, expansion.values["destination"] == nil,
-              !given.contains(where: { $0 == "--destination" || $0.hasPrefix("--destination=") }) else { return expansion }
+              !optionTokens(given).contains(where: { $0 == "--destination" || $0.hasPrefix("--destination=") }) else { return expansion }
         var result = expansion
         result.arguments += ["--destination", value]
         result.values["destination"] = value
@@ -126,6 +132,18 @@ public enum RunProfile {
         if !expansion.overridden.isEmpty { line += "; the command line replaced \(expansion.overridden.joined(separator: ", "))" }
         if !expansion.defaults.isEmpty { line += "; defaults: \(list(expansion.defaults))" }
         return line
+    }
+
+    /// Why a run of `expansion` stops before it starts when its file has `since: null` and the command line gives
+    /// neither `--since` nor what else chooses the mutants (files, `--only`, `--retry-unresolved`): how to give the
+    /// base, how to keep it in the file, and how to mutate every file on purpose. nil when the file names no such key.
+    public static func requiredBaseMessage(_ expansion: Expansion, command: String) -> String? {
+        guard let source = expansion.requiredBase else { return nil }
+        let file = URL(fileURLWithPath: expansion.file ?? MutatorConfig.defaultName).lastPathComponent
+        let profile = expansion.profile.map { " --profile \($0)" } ?? ""
+        let place = source == "config" ? "`run`" : "`profiles.\(expansion.profile ?? "")`"
+        let keep = ConfigFile.format(of: URL(fileURLWithPath: file)) == .json ? "\"since\": \"origin/<branch>\"" : "since: origin/<branch>"
+        return "`since` of \(place) in \(file) is null: these options mutate the lines changed since a base that the file does not name (init writes null when it finds no default branch), so \(command == "run" ? "nothing was run" : "\(command) proposes no run"). Give the branch that the change will be merged into: \(ToolInfo.name) \(command)\(profile) --since origin/<branch> (the GitHub Action gives the pull request's base by itself). To keep it, write it in \(place) of \(file) in place of null (\(keep)). To mutate every file on purpose, \(source == "config" ? "name the files, or take `since: null` out of `run` (it applies to every run, with a profile or without)" : "run without\(profile), or name the files")."
     }
 
     /// The arguments for one value: `--option value`, or `--option=value` when the value starts with `-` (the
@@ -174,6 +192,10 @@ public enum RunProfile {
         public var warnings: [String] = []
         public var profile: String?
         public var file: String?
+        /// Where `since: null` came from ("profile <name>" or "config"), when the command line gives no `--since`:
+        /// the file asks for a base that it does not name (`init` writes it so when it found no default branch).
+        /// `run` and `plan` then ask for the base instead of mutating every file (`requiredBaseMessage`).
+        public var requiredBase: String?
 
         public init() {}
     }
@@ -183,7 +205,7 @@ public enum RunProfile {
     }
 
     /// The arguments for the `run` options of the config file at `url` (common `run` and profile `profile`) that the
-    /// command line `given` does not set itself. Errors and warnings end with where the keys are documented.
+    /// command line `given` does not set itself (in its options before a standalone `--`). Errors and warnings end with where the keys are documented.
     public static func expand(configAt url: URL, profile: String?, given: [String]) throws -> Expansion {
         let link = "see \(ConfigFile.runOptionsDocumentation)"
         do {
@@ -196,6 +218,7 @@ public enum RunProfile {
     }
 
     static func expandUnlinked(configAt url: URL, profile: String?, given: [String]) throws -> Expansion {
+        let given = optionTokens(given)
         var result = Expansion()
         result.profile = profile
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -254,6 +277,11 @@ public enum RunProfile {
             let flags = key.kind == .sharedProcess ? ["--shared-process", "--shared-process=auto", "--shared-process-auto", "--shared-process=off", "--shared-process-off"] : [key.option]
             if given.contains(where: { argument in flags.contains { argument == $0 || argument.hasPrefix($0 + "=") } }) {
                 result.overridden.append(name)
+                continue
+            }
+            // `since: null` asks for a base: the run needs `--since` (or files, `--only`, `--retry-unresolved`)
+            if name == "since", value is NSNull {
+                result.requiredBase = source
                 continue
             }
             let place = "\(url.lastPathComponent): `\(name)` (\(source))"

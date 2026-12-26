@@ -252,6 +252,18 @@ A pull request that only adds or changes tests changes no production line, so th
 2. It runs those files twice, on every line (`since` is not applied): with the tests of the merge base, in a detached `git worktree` in the runner's temporary directory and without annotations or comment, and then with the tests of the pull request, as the usual run of the action, which gives the outputs, the annotations and the comment. Neither run applies the gates of the inputs (`fail-on-survived`, `fail-under`, `baseline-report`, `stop-when-gate-decided`): the pull request has no mutated line of its own, and a gate on whole files would fail it for gaps that it did not touch. Gates in a `profile`, in the config file or in `args` still apply. The progress files are `progress-before.jsonl` and `progress.jsonl` of the report directory; the action adds them to `.git/info/exclude` of the checkout, so that the reports are not taken for runs of uncommitted changes.
 3. `xcmutate compare` matches the two reports by stable key. The comment, the job summary and `mutation.md` get a section with the mutants detected now and not before, those detected before and not now, and those undetected in both (ten of each). Mutants without a conclusion (`skipped`, `unmatched`, `unavailable`, for example when the production sources differ) are counted, with their reasons in the log and in `comparison.json`. The artifact also holds `before.json`, the report of the first run, and `acceptance-changes.json` when the pull request changes the accepted file.
 
+Under the key of each detection that was lost, the section gives the line, the mutation, and the tests that failed on the mutant in the run with the tests of the merge base. Under the key of each added detection, it gives the tests that fail on the mutant now. At most three names are shown, and `comparison.json` has them all ([the fields](usage.md#compare)). For a Crash, it says that the test process crashed in the test named. When the run named no test (a Timeout names none), it says that. A result that `--reuse` took over from an earlier run is marked as not run. A `comparison.json` of an earlier version has nothing about the run before: the section gives the key and the line, and for an added detection the tests that fail on it now. The names say which tests failed in that run. They do not show which edit of the tests lost the detection, or that no other test could have detected the mutant. This is the section of `scripts/verify-action-compare.sh` for a pull request that leaves `testDiscount` of `Fixtures/Impact` without its assertions:
+
+```text
+**Detected before, not now: 1**
+
+The tests named are those that the report of the run with the tests of the base branch names for the mutation. That does not show which edit lost the detection, or that no other test could detect it.
+
+- `Sources/Shop/Price.swift::Price.discounted(_:)::ternary-swap::9fba05e2abd6e66f`
+  - `Sources/Shop/Price.swift:3` · `? total - 10 : total` → `? total : total - 10`
+  - Before, `PriceTests/testDiscount()` failed on this mutation. After, the tests that ran passed with it (Survived).
+```
+
 Companions are the files besides tests that a compared pull request may change. They are given by their paths from the top of the repository, and each has to be a regular file at both ends (not a symbolic link):
 
 | Path | Companion |
@@ -386,6 +398,7 @@ A profile of `xcmutate.yml` holds run options. `xcmutate init` writes the destin
 - `--destination` in `args` counts as a destination given: no warning, and the action boots nothing.
 - Without `profile` and `destination`, the destination is `platform=macOS`.
 - `xcrun simctl list devices available`, as a step of the job, lists the simulators of the runner.
+- A profile with `since: null`, which `init` writes when it finds no default branch, [asks for a base](usage.md#a-profile-that-asks-for-a-base). In a `pull_request` event the action gives it the base branch of the pull request. In other events, and with `since: none`, the run stops with exit code 64 instead of mutating every file: set `since` to a ref, or use another profile for whole files.
 - The other options of the profile apply as written. `workers` in a nightly profile is the value for the Mac where `init` ran; set it for the runner. A standard GitHub macOS runner (three cores, seven GB) carries one simulator: two workers there finished fewer mutants in the same time than one ([speed.md](speed.md#two-workers-on-a-small-machine)).
 
 ```yaml
@@ -530,7 +543,7 @@ What each code says about the tests; [reports.md](reports.md#gates-and-exit-code
 | 4 | `--fail-under`: the score is below the threshold | They have gaps |
 | 5 | `--baseline-report`: an undetected mutant that the earlier report does not have | The change added a gap |
 | 6 | The tests fail without any mutant, or no test ran | Fix the tests or the selection first |
-| 7 | Not everything could be examined: mutants could not be run (with or without a gate; the report says how many beside its score), or a gate was requested and mutants were not run before `--time-limit` or a file could not be mutated | Nothing about the tests. Do not read it as "the tests are weak". If mutants could not be run, read the `workerDropped` warning: the simulator or the tests without mutants are what failed |
+| 7 | Not everything could be examined: mutants could not be run (with or without a gate; the report says how many beside its score), or a gate was requested and mutants were not run before `--time-limit`, the limit stopped the check for state left by earlier runs (`stoppedCheck`), a resumed run could not repeat that check (`checkNotRepeated`), or a file could not be mutated | Nothing about the tests. Do not read it as "the tests are weak". If mutants could not be run, read the `workerDropped` warning: the simulator or the tests without mutants are what failed |
 | 2 | The run itself did not work: build, simulator, the tool; or the time limit was reached before the first mutant | Nothing |
 | 64 | The options are wrong | Nothing |
 | 130 | Interrupted (the job was canceled) | Nothing |
@@ -547,7 +560,7 @@ In the order in which they should be tried:
    - The exit code is 0 without a gate. With a gate it is the gate's own code if the results so far already fail it (a survivor is a survivor), and otherwise 7, because a run that did not finish cannot confirm a gate.
    - Set the limit below the job's `timeout-minutes`, so that the job ends with a report instead of being canceled without one.
    - The limit counts from the start of the run and must leave room for the build and the two runs of the tests without mutants. If it is reached before the first mutant, there is no report and the exit code is 2.
-   - `--resume` continues a run that the limit cut short, in the same work directory.
+   - `--resume` continues a run that the limit cut short, in the same work directory. When the limit stopped the check after the last mutant (`stoppedCheck`), a resumed run cannot repeat that check and a gate on it ends with 7: run again without `--resume`.
 4. `--max-mutants 200`: examine at most that many mutants.
    - Which ones is decided by their stable keys alone. Each file gives a share of the sample in proportion to its mutants, and within a file the keys are taken in the order of their SHA-256. The same sources give the same sample in every run and on every machine. A change in one file reorders the mutants of that file only, and moves at most a few mutants of other files in or out of the sample.
    - With `--time-limit`, the sampled mutants run in an order that alternates between the files, in proportion to their shares of the sample (the order of the keys' priorities that choose the sample, so that the first k mutants of the order are the sample of `--max-mutants k`). Without a time limit they run file by file, which keeps the mutants of a shared process close together and its runs without mutants short. The reports keep the order of the files.
@@ -566,7 +579,8 @@ When the mutants of a nightly run take hours, `run --shard k/n` splits them acro
 - The share of a mutant depends on its stable key alone (SHA-256 of the key, modulo n), so every job splits the same sources the same way without talking to the others. The split comes after `--only` and `--max-mutants`: `--max-mutants 200 --shard 2/4` is the second quarter of the same 200.
 - A run with `--shard` takes no gate: the score of one shard says nothing about the run. Give the gates to `merge`.
 - `merge` refuses (exit code 2) a set of reports that is not the n shards of one split: a shard missing or given twice, reports of another commit, other sources or options, another tool version. Each report records how many mutants were split and a digest of their keys, and the shards together must hold exactly those. Missing work cannot pass a gate this way.
-- A shard that was cut short (`--time-limit`) leaves its mutants as not run in the merged report, as one run would.
+- A shard that was cut short (`--time-limit`, or a signal) leaves its mutants as not run in the merged report, as one run would. The merged report has one cause, from the shards in this order: a shard that was interrupted (a signal, such as Ctrl-C or a cancelled job) makes the merged run interrupted (`interrupted: true` without `timeLimitReached`; `merge` writes its reports and exits with 130, with or without a gate); otherwise a shard that reached its time limit makes it a time-limit stop (`interrupted` and `timeLimitReached`, with the budget and gate rules of `--time-limit`); otherwise it finished. A shard that reached its time limit while another was interrupted gets a warning `shardStopped` that names it.
+- `merge` refuses (exit code 2) a shard report whose stop flags contradict each other: a stop by `--stop-when-gate-decided` (a shard takes no gate), `timeLimitReached` without `interrupted`, or mutants not run (`pendingKeys`) in a shard that says it was not cut short. A shard that was cut short with no mutant left to run (in its final run without mutants) is valid.
 - `--resume` continues a shard in its own work directory; a different `--shard` is refused.
 - Every shard builds the project and runs the tests without mutants once. Splitting pays off only when the mutants take much longer than that; a pull request with a few mutants does not gain. The merged report adds up the times of the shards (machine time), not the wall-clock time of the jobs side by side. How much faster a split run is on GitHub's runners has not been measured.
 
