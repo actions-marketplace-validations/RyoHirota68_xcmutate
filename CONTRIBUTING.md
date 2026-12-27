@@ -68,7 +68,7 @@ Four kinds of tests deserve a note:
 An iOS app project made of small cases, each written to produce a known result.
 
 - `SampleApp/` is the app (SwiftUI and UIKit; default actor isolation `MainActor`, Swift 6, `InternalImportsByDefault`, warnings as errors), `LegacyKit/` a Swift 5 framework, `Packages/SampleKit` a local package, `SampleAppTests/` unit tests hosted by the app (XCTest and Swift Testing), `SampleAppUITests/` a UI test target that must stay out of mutant runs.
-- `SampleAppUnitATests/` and `SampleAppUnitBTests/` are two more unit-test targets, run by the scheme `SampleAppUnits` through the test plan `Units.xctestplan`, which has two configurations (Japanese and English). They cover `SampleApp/Units/UnitCases.swift` and exist for `--shared-process` with several targets and configurations.
+- `SampleAppUnitATests/` and `SampleAppUnitBTests/` are two more unit-test targets, run by the scheme `SampleAppUnits` through the test plan `Units.xctestplan`, which has two configurations (Japanese and English). They cover `SampleApp/Units/UnitCases.swift` and exist for `--shared-process` with several targets and configurations. The scheme `SampleAppUnitOrder` runs the same two targets through test plans of one configuration, `UnitOrder.xctestplan` and `UnitOrderReversed.xctestplan` (the targets in the other order), for `SampleApp/Units/UnitOrderCases.swift`: values computed once and cached, which a shared process sends back to run alone against all tests, one target after another (`scripts/verify-fixture-unit-order.sh`). It also runs `SampleApp/Units/UnitFirstCases.swift` with `--select-tests reach`, whose tests run only with `TEST_RUNNER_XCMUTATE_UNIT_FIRST=1`: the suite that detects the mutants is in the second target after a slow suite of the first, so later mutants of the declaration run that suite first, in a process of its own target.
 - `SampleApp.xcodeproj` is not committed; `project.yml` generates it.
 - Japanese text in the fixture is intentional. Comments, strings and test names in Japanese are there to check byte positions with multi-byte characters and display names of tests. Do not translate them. The `note` fields of `expected.json` are also in Japanese.
 
@@ -80,6 +80,7 @@ scripts/verify-fixture.sh <SIMULATOR-UDID> --shared-process        # about 9 min
 scripts/verify-fixture.sh <SIMULATOR-UDID> --shared-process auto   # the tool's default
 scripts/verify-fixture.sh <SIMULATOR-UDID> --select-tests reach    # the same with test selection by reach
 scripts/verify-fixture-units.sh <SIMULATOR-UDID> [--shared-process]  # two test-plan configurations, two unit-test targets
+scripts/verify-fixture-unit-order.sh <SIMULATOR-UDID>              # two unit-test targets of one configuration, both orders: six runs
 ```
 
 It runs every mutant with `xcmutate run` and compares each result with `expected.json`, together with the number of builds, the excluded files and the kinds of warnings. Every expectation must match, and no result may lack an expectation (the units script checks the `unitsExpected` fields). The scripts pass `--shared-process off` unless their arguments name a `--shared-process` option (or `--launch-directly`), so that their expectations stay those of one process per mutant. After a run with `--shared-process`, compare its report with that of one process per mutant using `scripts/compare-reports.py`: every verdict must be the same. You provide the simulator; `run` boots it if it is shut down and shuts it down again at the end. Booting it first (`xcrun simctl boot <UDID>`) keeps it running between runs. Everything it produces stays under `.build/`.
@@ -135,6 +136,8 @@ scripts/verify-muter-fixtures.sh [<SIMULATOR-UDID>]
 This fetches Muter at a fixed commit into `.build/external/muter` (nothing of it is committed here), runs its mutation examples and sample projects through xcmutate, and compares with Muter's unit-test expectations and regression snapshots. The macOS projects need no simulator; the iOS sample runs only when a UDID is given. A summary is written to `.build/muter-reports/summary.txt`. [docs/verification.md](docs/verification.md#muters-verification-data) says what to expect.
 
 To time xcmutate and Muter on the same iOS app, boot a simulator and run `scripts/benchmark-muter.sh <SIMULATOR-UDID> <output-dir>`. It builds Muter 17 and downloads a released xcmutate into `<output-dir>/tools`, and takes about two hours with three rounds. [docs/comparison.md](docs/comparison.md#raw-reports-and-how-to-run-it-again) has the published results and their raw reports.
+
+To time xcmutate alone on the iOS app of `Fixtures/Benchmark` (a cold run, an unchanged repeat and a repeat after a test gets its missing assertion, for the matched edits and for a pull request), boot a simulator and run `scripts/benchmark-xcmutate.sh <SIMULATOR-UDID> <output-dir> --rounds 3`. It needs XcodeGen, builds this checkout unless `XCMUTATE_BIN` names a binary, and fails when a run fails or an edit or a verdict differs from `Fixtures/Benchmark/expected.json`. Run it in a slot of `scripts/heavy-slot.py`. [docs/comparison.md](docs/comparison.md#swift-mutation-testing) has the results.
 
 ## Checking `--reuse`
 
@@ -380,7 +383,7 @@ and the slot-minutes left idle at the end. Both scripts describe the details.
 | Operators, embedding (what is mutated and how it is written) | Before the release: `scripts/verify-generated-programs.sh` and `scripts/verify-public-corpus.sh` |
 | Swift code of `Sources/` | `scripts/run-checks.py self-mutation`: `scripts/self-mutation.sh` on the lines the pull request changes (since its merge base with `origin/main`). A Survived mutant gets a test, an entry made with `xcmutate accept`, or its stable key in the description with the reason ([above](#the-tool-on-itself)) |
 | Operators, embedding, verdicts, test selection | Before the release: `scripts/verify-muter-fixtures.sh`; the release pull request says what changed in its summary |
-| Shared processes, starting test hosts, workers | The full fixture check with `--shared-process`, `scripts/verify-fixture-units.sh` both ways, and `scripts/compare-reports.py` on that pair. Before the release: the full fixture check with one process per mutant and `scripts/verify-muter-fixtures.sh` both ways (`MUTER_RUN_ARGS=--shared-process`), each pair compared |
+| Shared processes, starting test hosts, workers | The full fixture check with `--shared-process`, `scripts/verify-fixture-units.sh` both ways, and `scripts/compare-reports.py` on that pair; `scripts/verify-fixture-unit-order.sh` (two targets of one configuration, both orders, and suites run first in their own target, against one process per mutant). Before the release: the full fixture check with one process per mutant and `scripts/verify-muter-fixtures.sh` both ways (`MUTER_RUN_ARGS=--shared-process`), each pair compared |
 | The order of runs, the runs without mutants, timeouts (anything whose cost grows with the length of the tests) | Also `scripts/measure-load.sh` before and after, with and without `--shared-process`, and `scripts/compare-reports.py` on each pair |
 | `--reuse` | `scripts/verify-reuse.sh <SIMULATOR-UDID>` |
 | `--remove-crash-reports`, `Sources/MutatorRunner/CrashReportCleanup.swift` | `scripts/verify-crash-cleanup.sh <checkout of xcmutate-action-test>` (the workflow `verify-crash-cleanup.yml` runs it on GitHub), and the full fixture check with `--shared-process --remove-crash-reports` |
@@ -388,14 +391,16 @@ and the slot-minutes left idle at the end. Both scripts describe the details.
 | The agent report (`--reporter agent`), unknown `--only` keys, `incompleteReasons` | `scripts/verify-agent-report.sh` |
 | Interrupting, `--time-limit`, `--resume`, `--max-mutants` | `scripts/verify-time-limit.sh` |
 | `--select-tests impact`, `--write-impact-map` | `scripts/verify-impact.sh` |
-| `test-scope`, `compare` | `scripts/verify-test-scope.sh` |
+| `test-scope`, `compare` | `scripts/verify-test-scope.sh`, and `scripts/verify-ios-test-scope.sh <SIMULATOR-UDID>` (an iOS app with an XCTest and a Swift Testing target, and the action's comparison on it; 10 to 20 minutes) |
 | `--retry-unresolved` | `scripts/verify-retry-unresolved.sh` |
 | `init`, run options in the config file | `scripts/verify-init.sh`, and `init` on the fixture app with a simulator of your own |
 | `--confirm-kills restore` | The full fixture check with `--confirm-kills restore` on a simulator of your own |
 | `examples/ci.sh`, `examples/ci-services/` | `scripts/verify-ci-services.sh <SIMULATOR-UDID> <checkout of xcmutate-action-test>`; say in the pull request that the examples were not run on the services |
+| The comparison of `test-only-pull-requests` on an iOS app | `scripts/verify-ios-test-scope.sh <SIMULATOR-UDID>`, for `action/compare-tests.py`, `action/comparison-gate.sh` and the fixture's `Packages/SampleKit/Package.swift`, which it copies |
 | `action.yml`, `action/`, `examples/` | `scripts/verify-action.sh`, and for `action/run.sh`, `action/compare-tests.py`, `action/comparison-gate.sh`, `action/result.sh` and `action/comment.sh` also `scripts/verify-action-compare.sh` (CI runs it as well); say in the pull request that the change was not run on GitHub, or where it was |
 | `scripts/make-release.sh`, `scripts/publish-release.py`, `scripts/assemble-release.py`, `packaging/`, `.github/workflows/release.yml`, `Package.swift` | `scripts/make-release.sh`, `scripts/verify-publish-release.py` and `scripts/verify-assemble-release.py` (CI runs these two as well) |
 | `Fixtures/SampleApp` | `swift test` and the full fixture check |
+| `scripts/benchmark-xcmutate.sh`, `scripts/benchmark/`, `Fixtures/Benchmark` | `scripts/verify-benchmark-report.py` (CI runs it as well); when the fixture or the runs change, also one round of the benchmark on a simulator of your own, as below, which the list of checks leaves out: say in the pull request whether it was run |
 
 The long checks do not run in CI ([docs/ci.md](docs/ci.md) explains why), so the pull request states which ones were run and their result lines.
 

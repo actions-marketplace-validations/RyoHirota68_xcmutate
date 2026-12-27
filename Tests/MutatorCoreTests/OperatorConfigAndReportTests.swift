@@ -586,6 +586,38 @@ struct ConfigJournalAndReportTests {
         #expect(none.attribution == nil)
     }
 
+    /// #491: the results that a run wrote before its checks after the last mutant started, which `--resume` takes
+    /// over (#474); a later result of a key, from a run that continued it, is not among them.
+    @Test func theJournalKeepsWhichResultsCameBeforeTheChecks() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("journal.jsonl")
+        let journal = Journal(url: url)
+        try journal.start(fingerprint: "abc")
+        try journal.record(Self.settled(Self.observation("k1", id: 1, failed: 1)))
+        try journal.record(Self.settled(Self.observation("k2", id: 2, failed: 1)))
+        #expect(journal.settledBeforeChecks.isEmpty)
+        try journal.record(checksStarted: [0])
+        #expect(journal.settledBeforeChecks == ["k1", "k2"])
+        try journal.record(Self.settled(Self.observation("k2", id: 2, failed: 1)))
+        try journal.record(Self.settled(Self.observation("k3", id: 3, failed: 1)))
+        #expect(journal.settledBeforeChecks == ["k1"])
+        journal.close()
+        let reloaded = Journal(url: url)
+        #expect(reloaded.load())
+        #expect(reloaded.settledBeforeChecks == ["k1"])
+        // Checks that stand only for the results that their run held: a record that it did not use is left out
+        try journal.record(checksStarted: [0], standing: ["k1", "k3", "gone"])
+        #expect(journal.settledBeforeChecks == ["k1", "k3"])
+        journal.close()
+        let again = Journal(url: url)
+        #expect(again.load())
+        #expect(again.settledBeforeChecks == ["k1", "k3"])
+        try reloaded.start(fingerprint: "def")
+        #expect(reloaded.settledBeforeChecks.isEmpty)
+        reloaded.close()
+    }
+
     @Test func journalSurvivesATruncatedLastLine() throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1493,6 +1525,29 @@ struct ConfigJournalAndReportTests {
             == ["note", "", "/out/wxyz/C.swift:4:9: error: outside too", "/work/src/D.swift:4:9: error: another file", "/other/C.swift:4:9: error: outside"])
     }
 
+    /// The failed build without the suspects while lines wait for their bisection (#518): a log without compiler
+    /// errors stops the run instead of giving the lines up; one that pins mutants removes them and keeps the lines;
+    /// one with errors that pin nothing gives the lines up.
+    @Test func aFailedBuildWithoutTheSuspectsIsReadBeforeTheLinesGo() {
+        var m = ConfigJournalAndReportTests.mutant(0, file: "C.swift", line: 4)
+        m.regionLines = LineSpan(start: 4, end: 4)
+        let line = RunSession.UnpinpointedLine(file: "C.swift", line: 4, mutants: [m], description: "C.swift:4:9: x")
+        let other = ConfigJournalAndReportTests.mutant(1, file: "C.swift", line: 9)
+        let root = URL(fileURLWithPath: "/work/src")
+        func read(_ log: String, pins: Bool) -> RunSession.FailedBaseReading {
+            RunSession.readingFailedBase(log, base: [other], lines: [line], root: root) { text in
+                pins && text.contains(":9:9:") ? [CompileCulprit(mutant: other, attribution: .direct, detail: "C.swift:9:9: b")] : []
+            }
+        }
+        for log in ["", "Command PhaseScriptExecution failed with a nonzero exit code", "error: Segmentation fault: 11"] {
+            #expect(read(log, pins: true) == .withoutCompilerErrors, "\(log)")
+        }
+        let pinned = read("/work/src/C.swift:9:9: error: b", pins: true)
+        guard case .pinned(let culprits) = pinned else { Issue.record("\(pinned)"); return }
+        #expect(culprits.map(\.mutant.id) == [1] && culprits.allSatisfy { $0.attribution.isCollateral })
+        #expect(read("/work/src/C.swift:9:9: error: b", pins: false) == .nothingPinned)
+    }
+
     /// What a failed build without the lines' mutants pins goes as collateral, never as an examined CompileError: that
     /// build fails for a cause not pinned yet. The log is read without the lines' errors first, then with them.
     @Test func whatAFailedBaseBuildPinsGoesAsCollateral() {
@@ -1544,6 +1599,97 @@ struct ConfigJournalAndReportTests {
     }
 
     /// A statement removal has no mutated branch to pinpoint: alone on its line it is still its own CompileError.
+    /// The only mutant of a line with an error in none of its branches is removed directly but unconfirmed: a later
+    /// build without it that fails on that line again makes it collateral, whether or not its declaration has other
+    /// mutants; a build that passes keeps it a direct CompileError, with no extra build (#406).
+    @Test func theOnlyMutantOfALineIsConfirmedByTheNextBuild() throws {
+        let (session, mutants) = attributionCase()
+        // Line 8, outside the branch of its only mutant: direct, unconfirmed
+        let single = session.analyzeCompileErrors(in: "/work/src/C.swift:8:5: error: nope\n", mutants: mutants).culprits
+        #expect(single.map(\.attribution) == [.direct] && single.map(\.unconfirmedLines) == [["C.swift:8"]])
+        // In its branch: confirmed at once, also when the other diagnostic comes first
+        let position = try branchPosition(session, 3)
+        for log in ["/work/src/C.swift:8:5: error: nope\n/work/src/C.swift:\(position): error: own\n",
+                    "/work/src/C.swift:\(position): error: own\n/work/src/C.swift:8:5: error: nope\n"] {
+            let pinned = session.analyzeCompileErrors(in: log, mutants: mutants).culprits
+            #expect(pinned.map(\.mutant.id) == [3] && pinned.map(\.unconfirmedLines) == [[]], "\(log)")
+        }
+        // The next build fails on line 8 again: not examined, and a requested gate cannot pass
+        let again = RunSession.revisit(single, failingLines: ["C.swift:8", "C.swift:2"])
+        #expect(again.kept.isEmpty && again.collateral.map(\.attribution) == [.line])
+        #expect(again.collateral.first?.detail.hasPrefix("excluded as the only mutant on line C.swift:8") == true)
+        let gate = try gateAfterResume(again.collateral, mutants: mutants, gate: Gate(failUnder: 50))
+        #expect(gate.exits == [ExitCodes.incomplete] && gate.report.collateralCount == 1)
+        // It fails elsewhere: still unconfirmed (decided when the build passes)
+        let elsewhere = RunSession.revisit(single, failingLines: ["C.swift:4"])
+        #expect(elsewhere.collateral.isEmpty && elsewhere.kept == single)
+        #expect(try gateAfterResume(elsewhere.kept, mutants: mutants, gate: Gate(failUnder: 50)).exits.isEmpty)
+        // Two lines outside its branch, in either order: both are watched
+        for log in ["/work/src/C.swift:8:5: error: a\n/work/src/C.swift:9:1: error: b\n", "/work/src/C.swift:9:1: error: b\n/work/src/C.swift:8:5: error: a\n"] {
+            var spanning = mutants
+            spanning[3].regionLines = LineSpan(start: 8, end: 9)
+            let both = session.analyzeCompileErrors(in: log, mutants: spanning).culprits
+            #expect(both.map(\.unconfirmedLines) == [["C.swift:8", "C.swift:9"]], "\(log)")
+            #expect(RunSession.revisit(both, failingLines: ["C.swift:9"]).collateral.count == 1)
+        }
+        // Confirmed without a build only when the build that passes lacks this mutant alone, with the same comparisons
+        #expect(RunSession.confirmedAlone(before: (active: 10, observing: [1]), active: 9, observing: [1]))
+        #expect(!RunSession.confirmedAlone(before: (active: 10, observing: [1]), active: 8, observing: [1]))
+        #expect(!RunSession.confirmedAlone(before: (active: 10, observing: [1]), active: 9, observing: []))
+        #expect(!RunSession.confirmedAlone(before: nil, active: 9, observing: []))
+        // The places of a log's errors, relative to the sources
+        #expect(session.errorLines(inLog: "/work/src/C.swift:8:5: error: a\n/elsewhere/X.swift:3:1: error: b\n/work/src/C.swift:9:1: warning: c\n") == ["C.swift:8"])
+    }
+
+    /// The only mutants of lines removed with others (#406), after the build without them passed: a CompileError of its
+    /// own only when a build that passes fails with that mutant alone added; the builds it makes, and the limit.
+    @Test func mutantsRemovedTogetherAreCountedOnlyWhenTheyFailAlone() throws {
+        func culprit(_ id: Int) -> CompileCulprit {
+            CompileCulprit(mutant: ConfigJournalAndReportTests.mutant(id), attribution: .direct, detail: "d\(id)", unconfirmedLines: ["C.swift:\(id)"])
+        }
+        func check(_ ids: [Int], budget: Int = 16, fails: @escaping (Set<Int>) -> Bool) -> (direct: [Int], compiling: [Int], collateral: [Int], made: [[Int]], lastBuilt: Bool) {
+            var made: [[Int]] = []
+            let result = RunSession.confirmRemovedTogether(ids.map(culprit), budget: budget) { extra in
+                made.append(extra.map(\.id))
+                return !fails(Set(extra.map(\.id)))
+            }
+            #expect(result.builds == made.count)
+            #expect(result.collateral.allSatisfy { $0.attribution == .line } && result.direct.allSatisfy { $0.attribution == .direct && $0.unconfirmedLines.isEmpty })
+            return (result.direct.map(\.mutant.id), result.compiling.map(\.id), result.collateral.map(\.mutant.id), made, result.lastBuilt)
+        }
+        // All compile together: one build
+        let all = check([1, 2]) { _ in false }
+        #expect(all.compiling == [1, 2] && all.made == [[1, 2]] && all.lastBuilt && all.direct.isEmpty)
+        // One that fails alone, the only one: that build was it alone
+        let one = check([1]) { $0.contains(1) }
+        #expect(one.direct == [1] && one.made == [[1]] && !one.lastBuilt)
+        // 2 breaks the line of 1 as well as its own: 1 compiles, 2 fails alone
+        let breaksOther = check([1, 2]) { $0.contains(2) }
+        #expect(breaksOther.direct == [2] && breaksOther.compiling == [1] && breaksOther.made == [[1, 2], [1], [1, 2], [2]])
+        #expect(!breaksOther.lastBuilt)
+        // 2 fails only with 1: it builds alone, so it goes as collateral, and 1 is run
+        let together = check([1, 2]) { $0.isSuperset(of: [1, 2]) }
+        #expect(together.direct.isEmpty && together.compiling == [1] && together.collateral == [2] && together.made == [[1, 2], [1], [1, 2], [2]])
+        // The first fails alone, the second compiles: the last build is the one to test
+        let firstFails = check([1, 2]) { $0.contains(1) }
+        #expect(firstFails.direct == [1] && firstFails.compiling == [2] && firstFails.made == [[1, 2], [1], [2]] && firstFails.lastBuilt)
+        // Nothing to check: no build, and the build that passed is still the last one
+        let nothing = check([]) { _ in false }
+        #expect(nothing.made.isEmpty && nothing.compiling.isEmpty && nothing.lastBuilt)
+        // The limit: none left at all (no build, so the build that passed is still the last one, #544), then none left
+        // for the mutants after the first ones
+        let noneLeft = check([1, 2], budget: 0) { _ in false }
+        #expect(noneLeft.collateral == [1, 2] && noneLeft.made.isEmpty && noneLeft.compiling.isEmpty && noneLeft.lastBuilt)
+        let limited = check([1, 2, 3], budget: 3) { $0.contains(2) }
+        #expect(limited.compiling == [1] && limited.direct.isEmpty && limited.collateral == [2, 3] && limited.made.count == 3)
+        // The limit after the build of all of them failed: nothing left to test
+        let afterAll = check([1, 2], budget: 1) { _ in true }
+        #expect(afterAll.collateral == [1, 2] && afterAll.made == [[1, 2]] && !afterAll.lastBuilt)
+        // The limit right after one was put back: each of the rest once, and that build is still the one to test
+        let afterOne = check([1, 2, 3, 4], budget: 2) { $0.count > 1 }
+        #expect(afterOne.compiling == [1] && afterOne.collateral == [2, 3, 4] && afterOne.made == [[1, 2, 3, 4], [1]] && afterOne.lastBuilt)
+    }
+
     @Test func aStatementRemovalAloneOnItsLineIsItsOwnError() throws {
         let source = """
         final class D {

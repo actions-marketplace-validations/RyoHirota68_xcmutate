@@ -414,6 +414,31 @@ import Testing
         }
     }
 
+    /// Workers on one destination: a detection seen side by side says on the progress output that it will be run again
+    /// alone, and its result there says it ran alone, while a result of the runs side by side names its worker.
+    @Test func theProgressOutputSaysWhichRunsWereSideBySideAndWhichAlone() throws {
+        try withTemporaryDirectory { directory in
+            let model = Model()
+            model.sharedDestination = true
+            model.behaviours = [0: .fails, 1: .passes]
+            let recorder = ProgressRecorder(heartbeat: .manual)
+            let url = directory.appendingPathComponent("progress.jsonl")
+            try recorder.open(url, append: false)
+            let executor = try run(model, mutants: 2, workers: 2, progress: recorder, in: directory)
+            recorder.finish(exitCode: 0)
+            #expect(statuses(executor) == [.killed, .survived])
+            let events = try ProgressRecorderTests.events(url)
+            let messages = events.filter { $0["event"] as? String == "message" }.compactMap { $0["text"] as? String }
+            #expect(messages.contains { $0.hasPrefix("#0 was detected (Killed) while 2 workers were running; it will be run again alone at the end") },
+                    "\(messages)")
+            let how = Dictionary(events.filter { $0["event"] as? String == "mutant" }.compactMap { event in
+                (event["id"] as? Int).flatMap { id in (event["how"] as? String).map { (id, $0) } }
+            }, uniquingKeysWith: { _, last in last })
+            #expect(how[0]?.hasPrefix("alone") == true, "\(how)")
+            #expect(how[1]?.hasPrefix("worker ") == true, "\(how)")
+        }
+    }
+
     /// Workers on one destination: the serial runs at the end start with a run without mutants on each worker they
     /// use (nothing is known about what the runs side by side left there), and a mutant set back because that worker
     /// was then given up is not counted towards `Schedule.serialPutBackLimit` (#466). Here the serial runs give up
@@ -446,9 +471,26 @@ import Testing
                     let model: Model
                     var controls = 0
                     let lock: NSLock
+                    /// Worker 1's runs of mutants wait until worker 2 has started one: on a busy machine worker 2's
+                    /// thread may start after worker 1 has taken every mutant, and it would never run one (#526).
+                    let firstRun = NSCondition()
+                    var worker2Ran = false
                     init(_ model: Model, _ lock: NSLock) { self.model = model; self.lock = lock }
                     func execute(_ mutant: Mutant, worker: Int, attempt: Int) throws -> (MutantObservation, log: String) {
-                        try model.execute(mutant, worker: worker, attempt: attempt)
+                        firstRun.lock()
+                        if worker == 1 {
+                            worker2Ran = true
+                            firstRun.broadcast()
+                        } else {
+                            // A limit, so that a worker 2 that never runs a mutant fails the test instead of hanging it:
+                            // once it is reached, no run waits any more
+                            let deadline = Date().addingTimeInterval(60)
+                            while !worker2Ran {
+                                if !firstRun.wait(until: deadline) { worker2Ran = true }
+                            }
+                        }
+                        firstRun.unlock()
+                        return try model.execute(mutant, worker: worker, attempt: attempt)
                     }
                     func control(worker: Int, only: [String]?) -> (passed: Bool, failed: [String], log: String, seconds: Double) {
                         let result = model.control(worker: worker, only: only)
@@ -700,15 +742,16 @@ import Testing
             let accepted = try gateRun(Gate(failUnder: 75), count: 5, settled: [0: .killed, 1: .killed, 2: .killed], reached: [4],
                                        behaviours: [4: .passes], accepted: [3], in: directory)
             #expect(accepted.decision?.hasPrefix("passes: --fail-under, the score stays at 75.0% or more (at least 75.0% with 1 mutants still to come)") == true, "\(accepted.decision ?? "")")
-            // Resumed and reused together: 2 reused Killed, from the journal 1 Killed and 1 Survived, 2 to run. Open at
-            // first (at least 3/6, at most 5/6); after a Killed at least 4/6 = 66.7% >= 60, with 1 still to come.
-            // Without the reused Killed it would still be open (at least 2/4)
+            // Resumed and reused together: 2 reused Killed, from the journal 1 Killed and 1 Survived. The Killed of the
+            // journal is run again after the others (#491), so 3 are to run. Open at first (at least 2/6, at most 5/6)
+            // and after a Killed (at least 3/6); after the next Killed at least 4/6 = 66.7% >= 60, with 1 still to come
+            // (the Killed of the journal). Without the reused Killed it would still be open (at least 2/4)
             let resumed = try gateRun(Gate(failUnder: 60), count: 6, settled: [0: .killed, 1: .killed], reached: [2, 3, 4, 5],
-                                      behaviours: [4: .fails, 5: .passes], resumed: [2: true, 3: false], in: directory)
+                                      behaviours: [2: .fails, 4: .fails, 5: .fails], resumed: [2: true, 3: false], in: directory)
             #expect(resumed.decision?.hasPrefix("passes: --fail-under, the score stays at 60.0% or more (at least 66.7% with 1 mutants still to come)") == true, "\(resumed.decision ?? "")")
-            #expect(resumed.ranBeforeDecision == ["m4"])
-            #expect(resumed.report.resumedCount == 2)
-            #expect(resumed.report.results.map(\.mutant.id) == [0, 1, 2, 3, 4])
+            #expect(resumed.ranBeforeDecision == ["m4", "c", "m5"])
+            #expect(resumed.report.resumedCount == 1)
+            #expect(resumed.report.results.map(\.mutant.id) == [0, 1, 3, 4, 5])
             #expect(resumed.report.score == 0.8)
             #expect(resumed.failures.isEmpty)
             // --fail-on-survived: a gap that was in before the executor decides it before anything runs

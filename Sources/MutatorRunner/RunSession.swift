@@ -97,6 +97,8 @@ public struct RunConfiguration: Sendable {
     public var reproduction: RunReport.Reproduction?
     /// `--trust-shared-survivors`: do not run again, alone, the mutants whose tests passed in a shared process.
     public var trustSharedSurvivors = false
+    /// The verdicts of the report of `--baseline-report`, for `--shared-process auto` (#539); nil without one.
+    public var earlierVerdicts: SharedProcessChoice.EarlierVerdicts?
     /// `--workers`: number of test destinations that run mutants at the same time.
     public var workers = 1
     /// `--no-direct-launch` (false): with `--shared-process`, let `xcodebuild` start every test process. By default
@@ -289,7 +291,7 @@ public final class RunSession {
     func progress(_ message: String) { recorder.print(message) }
 
     /// A phase of this run begins (the one before ends).
-    private func beginPhase(_ name: String, hint: (() -> String?)? = nil) {
+    func beginPhase(_ name: String, hint: (() -> String?)? = nil) {
         phaseID = recorder.begin(name, hint: hint)
     }
 
@@ -526,23 +528,7 @@ public final class RunSession {
         progress("work copy: \(copied) files at \(layout.sourceDirectory.path)")
 
         // 3. Instrumentation and build. Mutants that do not compile are removed and the build is repeated
-        var active = selected
-        observing = config.recordInfection ? InfectionObservation.observable(selected, sources: sources) : []
-        var observationDropped = 0
-        var observationRounds = 0
-        // Those known from the previous record not to compile are removed from the start
-        var resumedLineMutants: [Mutant] = []
-        if config.resume {
-            resumedLineMutants = selected.filter { journal.compileErrors[$0.key]?.attribution == .line }
-            for mutant in selected {
-                if let failure = journal.compileErrors[mutant.key] { record(mutant, .compileError, detail: failure.detail, attribution: failure.resumedAttribution) }
-            }
-            active.removeAll { journal.compileErrors[$0.key] != nil }
-        }
-        func recordCompileError(_ culprit: CompileCulprit) throws {
-            record(culprit.mutant, .compileError, detail: culprit.detail, attribution: culprit.attribution)
-            try journal.record(compileError: culprit.mutant.key, detail: culprit.detail, attribution: culprit.attribution)
-        }
+        let preparation = XcodePreparation(xcode: xcode, stop: stop)
         // A simulator that is not booted is booted and shut down by xcodebuild for every test run: a destination that
         // is shut down is booted once, while the build runs, and shut down again when the run ends (also after an
         // interrupt or a failure). One that is booted is left as it is.
@@ -551,360 +537,19 @@ public final class RunSession {
         if config.xcode.runner == .xcodebuild {
             destinationBoot.start(destinations: [config.xcode.destination] + config.additionalDestinations)
         }
-        var xctestrun: URL?
-        var otherXctestruns: [URL] = []
-        let firstBuildStart = Date()
-        var buildIndex = 0
-        var rebuilds = 0
-        // The bisect builds of lines whose errors are in none of their mutants' branches (`--max-bisect-builds` again,
-        // counted apart from those of the suspects)
-        var lineBisectBuilds = 0
-        // Lines whose bisection could not be finished, and why (one warning after the builds)
-        var unresolvedLines: [(line: UnpinpointedLine, count: Int)] = []
-        var unresolvedReasons: [String] = []
-        // Removes lines that could not be bisected as collateral, each mutant with the line's reason
-        func giveUp(_ unresolved: [(line: UnpinpointedLine, mutants: [Mutant])], reason: String) throws {
-            for (line, mutants) in unresolved {
-                for m in mutants {
-                    try recordCompileError(CompileCulprit(mutant: m, attribution: .line,
-                                                          detail: "excluded with the other mutants on line \(line.line) (the error is on this line but in none of their mutated branches; \(reason)): \(line.description)"))
-                }
-                let removed = Set(mutants.map(\.id))
-                active.removeAll { removed.contains($0.id) }
-                unresolvedLines.append((line, mutants.count))
-                progress("excluded \(mutants.count) mutants of \(line.file):\(line.line) without examining them: \(reason)")
-            }
-            if !unresolved.isEmpty, !unresolvedReasons.contains(reason) { unresolvedReasons.append(reason) }
-        }
-        var bisectBuilds = 0
-        /// Instruments only the specified mutants and builds.
-        func build(_ mutants: [Mutant], label: String) throws -> (ok: Bool, log: URL) {
-            try instrument(mutants, sources: sources)
-            let log = logsDirectory.appendingPathComponent("build-\(buildIndex).log")
-            let bundle = resultsDirectory.appendingPathComponent("build-\(buildIndex).xcresult")
-            buildIndex += 1
-            beginPhase("build", hint: { [swiftPM = config.xcode.runner == .swiftpm] in RunProgress.buildHint(inLog: log.path, swiftPM: swiftPM) })
-            progress(label)
-            let outcome = try xcode.buildForTesting(resultBundle: bundle, log: log)
-            try stopIfInterrupted()
-            durations.buildSeconds += outcome.duration
-            durations.buildCount += 1
-            if !config.keepResultBundles { try? FileManager.default.removeItem(at: bundle) }
-            return (outcome.status == 0, log)
-        }
-        // A build that failed already with exactly the mutants of the next pass and no comparison (the build without the
-        // lines' mutants, once they are given up): its log is read again instead of building the same again
-        var failedBuild: (ids: Set<Int>, log: URL)?
-        /// The error for a build that failed without compiler errors: not caused by a mutant.
-        func noCompilerErrors(_ text: String, log: URL) -> Error {
-            RunError.stage("build", Self.buildFailureWithoutCompilerErrors(log: text, destination: config.xcode.destination,
-                                                                          destinationSource: Self.source(of: "destination", settings: config.settings),
-                                                                          githubActions: DestinationAdvice.onGitHubActions,
-                                                                          removedBesidePackage: removedBesidePackage)
-                           + missingFileHint(inLog: text), log: log.path)
-        }
-        while true {
-            let label = rebuilds == 0 ? "build-for-testing..." : "rebuilding without \(selected.count - active.count) mutants (attempt \(rebuilds))..."
-            let known = failedBuild.flatMap { $0.ids == Set(active.map(\.id)) && observing.isEmpty ? $0.log : nil }
-            failedBuild = nil
-            let (ok, log) = try known.map { (false, $0) } ?? build(active, label: label)
-            if ok {
-                (xctestrun, otherXctestruns) = xcode.xctestrun(since: firstBuildStart)
-                break
-            }
-            // The comparison that records infection must never cost a mutant: an error that it may have caused (see
-            // `observationErrors`) makes those mutants be built without it, and no mutant is blamed for such an error.
-            // Errors in mutated branches are handled as always in the same step
-            let failedText = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-            // Package macros that xcodebuild was not allowed to use stop every build whatever the mutants: no mutant is
-            // blamed for errors in the code that uses them, and no build is spent on finding one
-            if let message = Self.untrustedMacroStop(inLog: failedText) {
-                throw RunError.stage("build", message, log: log.path)
-            }
-            if !observing.isEmpty, let split = observationErrors(in: failedText, mutants: active) {
-                // At most two such rounds: then no mutant is compared any more, and the build goes on as without
-                if !split.located { observationRounds += 1 }
-                let drop = observationRounds >= 2 ? observing : split.dropped
-                observing.subtract(drop)
-                observationDropped += drop.count
-                let own = split.otherErrors.isEmpty ? [] : analyzeCompileErrors(in: split.otherErrors, mutants: active).culprits
-                for culprit in own { try recordCompileError(culprit) }
-                let removed = Set(own.map(\.mutant.id))
-                active.removeAll { removed.contains($0.id) }
-                progress("rebuilding without the infection check of \(drop.count) mutants (a build error may come from it)\(own.isEmpty ? "" : " and without \(own.count) mutants that do not compile")...")
-                continue
-            }
-            guard rebuilds < config.maxRebuilds else {
-                throw RunError.stage("build", "build still fails after \(rebuilds) rebuilds", log: log.path)
-            }
-            rebuilds += 1
-            let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
-            let analysis = analyzeCompileErrors(in: text, mutants: active)
-            if !analysis.culprits.isEmpty {
-                for culprit in analysis.culprits { try recordCompileError(culprit) }
-                let removed = Set(analysis.culprits.map(\.mutant.id))
-                active.removeAll { removed.contains($0.id) }
-                progress("excluded \(analysis.culprits.count) mutants that do not compile")
-                continue
-            }
-            // No compiler error at all (a failure in a script phase, linking, signing, etc.): not caused by a mutant
-            if CompilerDiagnostic.errors(inLog: text).isEmpty { throw noCompilerErrors(text, log: log) }
-            // Errors on lines with several mutants, in none of their branches (and nothing else to go by): bisect among
-            // the mutants of those lines. When the limit of bisect builds is reached, the rest of a line goes as
-            // collateral instead of stopping the run
-            // Every line built without the suspects: that build is the base of the suspects' bisection, made already
-            var baseBuilt = false
-            // Lines that could not be bisected and wait for the suspects' bisection in this pass
-            var pendingLines: (lines: [(line: UnpinpointedLine, mutants: [Mutant])], reason: String) = ([], "")
-            if !analysis.lines.isEmpty {
-                let lineIDs = Set(analysis.lines.flatMap { $0.mutants.map(\.id) })
-                let suspectIDs = Set(analysis.suspects.map(\.id))
-                let base = active.filter { !lineIDs.contains($0.id) && !suspectIDs.contains($0.id) }
-                progress("build errors are on lines with several mutants but in none of their mutated branches; bisecting the mutants of \(analysis.lines.count) line\(analysis.lines.count == 1 ? "" : "s")...")
-                // The comparisons of the infection check are left out of these builds: a comparison never costs a
-                // mutant, and an error of its own is found when the build is repeated with it. The build that failed
-                // had them, so the last line is not known to fail without them: it is built too
-                let comparisons = observing
-                observing = []
-                // A budget of its own: lines never take the bisect builds of the suspects, whose limit stops the run
-                // The log of the first build, the base's: read when that build fails
-                var baseLog: URL?
-                let outcome = try Self.bisectLines(base: base, lines: analysis.lines, budget: max(config.maxBisectBuilds - lineBisectBuilds, 0),
-                                                   othersLeftOut: !suspectIDs.isEmpty || !comparisons.isEmpty) { candidate in
-                    lineBisectBuilds += 1
-                    let built = try build(candidate, label: "bisect: \(candidate.count - base.count) mutants of lines with errors...")
-                    if baseLog == nil { baseLog = built.log }
-                    // A failure without compiler errors (a crash of the compiler, a full disk, a failed script phase) says
-                    // nothing about the mutants in the build: the run stops, as for any such build
-                    if !built.ok {
-                        let builtText = (try? String(contentsOf: built.log, encoding: .utf8)) ?? ""
-                        if CompilerDiagnostic.errors(inLog: builtText).isEmpty { throw noCompilerErrors(builtText, log: built.log) }
-                    }
-                    return built.ok
-                }
-                observing = comparisons
-                // The build without every line's mutants failed: its log, read for the base's mutants alone, may point at
-                // the cause elsewhere (a mutant that changes what the line uses). Those mutants go, the lines stay in the
-                // build, and the next build shows whether a line still fails. That build is not counted as a bisection of
-                // the lines. Without such a cause the lines go as collateral (below)
-                var unresolvedReason = outcome.reason ?? ""
-                if outcome.baseFailed, let baseLog {
-                    let baseText = (try? String(contentsOf: baseLog, encoding: .utf8)) ?? ""
-                    // Not a compiler error (a crash of the compiler, a full disk, a failed script phase): the lines are
-                    // not given up for it, and the run stops as for any build that fails without compiler errors
-                    if CompilerDiagnostic.errors(inLog: baseText).isEmpty { throw noCompilerErrors(baseText, log: baseLog) }
-                    let outside = Self.pinnedOutside(in: baseText, base: base, lines: analysis.lines, root: sourceDirectory) { analyzeCompileErrors(in: $0, mutants: base).culprits }
-                    if outside.isEmpty, let first = CompilerDiagnostic.errors(inLog: Self.withoutDiagnostics(on: analysis.lines, in: baseText, root: sourceDirectory)).first {
-                        // A cause that the log does not pin on a mutant: the lines go, and the warning says where
-                        unresolvedReason += " (it fails at \(URL(fileURLWithPath: first.path).lastPathComponent):\(first.line): \(first.message))"
-                    }
-                    if !outside.isEmpty {
-                        lineBisectBuilds -= outcome.builds
-                        for culprit in outside { try recordCompileError(culprit) }
-                        let removed = Set(outside.map(\.mutant.id))
-                        active.removeAll { removed.contains($0.id) }
-                        progress("excluded \(outside.count) mutants that do not compile (found in the build without the mutants of the lines with errors)")
-                        continue
-                    }
-                }
-                if let culprit = outcome.culprit {
-                    try recordCompileError(CompileCulprit(mutant: culprit.mutant, attribution: .bisection,
-                                                          detail: "found by bisection among the mutants of line \(culprit.line.line): \(culprit.line.description)"))
-                    active.removeAll { $0.id == culprit.mutant.id }
-                    progress("excluded mutant #\(culprit.mutant.id) found by bisection")
-                }
-                // A line that could not be built without the comparisons while the build that failed had them: the
-                // comparisons go first (they may be the cause, and a comparison never costs a mutant); the next build
-                // shows what is left. A line that failed without them is not helped by that
-                // A line never built without the suspects while there are suspects: they may be its cause, and their
-                // bisection (a limit of its own) goes first, with the lines in the build
-                let suspectsFirst = outcome.unresolvedUnbuilt && comparisons.isEmpty && !suspectIDs.isEmpty
-                if outcome.unresolvedUnbuilt, !comparisons.isEmpty {
-                    if outcome.builds > 0 { rebuilds -= 1 }
-                    observing = []
-                    observationDropped += comparisons.count
-                    progress("rebuilding without the infection check of \(comparisons.count) mutants before giving up lines with errors that could not be bisected...")
-                    continue
-                }
-                if suspectsFirst { pendingLines = (outcome.unresolved, unresolvedReason) }
-                else {
-                    try giveUp(outcome.unresolved, reason: unresolvedReason)
-                    if outcome.baseFailed, let baseLog { failedBuild = (Set(base.map(\.id)), baseLog) }
-                }
-                if !suspectsFirst, outcome.culprit != nil || !outcome.unresolved.isEmpty {
-                    // Not a rebuild of `--max-rebuilds` when it made bisect builds, which have their own limit; a pass
-                    // without one (none left) counts
-                    if outcome.builds > 0 { rebuilds -= 1 }
-                    continue
-                }
-                // Every line builds without the comparisons and without the suspects (or the suspects go first). With comparisons, they may have
-                // failed the build: they go, and no mutant is blamed (the next build, without them, shows what is left)
-                if !comparisons.isEmpty {
-                    observing = []
-                    observationDropped += comparisons.count
-                    progress("rebuilding without the infection check of \(comparisons.count) mutants (the build fails with it, and every line with errors builds without it)...")
-                    continue
-                }
-                // The cause is among the suspects (or may be), bisected below with the lines in the build
-                baseBuilt = outcome.allBuilt
-            }
-            // The diagnostics point neither at a mutant's line nor at a declaration containing a mutant (inside a macro expansion, another file, etc.): bisect to find them one by one.
-            // Lines whose errors are in none of their mutants' branches wait for the next build
-            let suspects = analysis.suspects.isEmpty ? active : analysis.suspects
-            let suspectIDs = Set(suspects.map(\.id))
-            let base = active.filter { !suspectIDs.contains($0.id) }
-            progress("build errors do not point to a mutant; bisecting \(suspects.count) mutants...")
-            guard baseBuilt || bisectBuilds < config.maxBisectBuilds else {
-                // Lines waiting for this bisection go as collateral instead of stopping the run
-                if !pendingLines.lines.isEmpty {
-                    try giveUp(pendingLines.lines, reason: pendingLines.reason)
-                    continue
-                }
-                throw RunError.stage("build", "bisect build limit reached", log: log.path)
-            }
-            let (baseOK, baseLog): (Bool, URL)
-            if baseBuilt { (baseOK, baseLog) = (true, log) }
-            else {
-                bisectBuilds += 1
-                (baseOK, baseLog) = try build(base, label: "bisect: building without the \(suspects.count) suspects...")
-            }
-            // Without the suspects the build still fails with lines that could not be bisected: the lines go as
-            // collateral (their mutants were never built without the suspects, and the project's own build is not in doubt yet)
-            if !baseOK, !pendingLines.lines.isEmpty {
-                // What the build without the suspects pins among its own mutants goes first, and the lines stay
-                let baseText = (try? String(contentsOf: baseLog, encoding: .utf8)) ?? ""
-                let pinned = Self.pinnedOutside(in: baseText, base: base, lines: pendingLines.lines.map(\.line), root: sourceDirectory) { analyzeCompileErrors(in: $0, mutants: base).culprits }
-                if !pinned.isEmpty {
-                    for culprit in pinned { try recordCompileError(culprit) }
-                    let removed = Set(pinned.map(\.mutant.id))
-                    active.removeAll { removed.contains($0.id) }
-                    progress("excluded \(pinned.count) mutants that do not compile (found in the build without the suspects)")
-                    continue
-                }
-                try giveUp(pendingLines.lines, reason: pendingLines.reason)
-                continue
-            }
-            guard baseOK else {
-                let baseText = (try? String(contentsOf: baseLog, encoding: .utf8)) ?? ""
-                // The compiler's own words first: with no mutant in the build, these are errors of the project
-                let errors = CompilerDiagnostic.errors(inLog: baseText).prefix(5).map { "\n    \($0.path):\($0.line):\($0.column): \($0.message)" }.joined()
-                throw RunError.stage("build", "build-for-testing fails without any of the suspected mutants: the project (product code or tests) does not build as it is\(errors.isEmpty ? "" : ":" + errors)" + missingFileHint(inLog: baseText), log: baseLog.path)
-            }
-            var limitReached = false
-            let culprit = try CompileBisector.findCulprit(base: base, suspects: suspects) { candidate in
-                guard bisectBuilds < config.maxBisectBuilds else { limitReached = true; return true }
-                bisectBuilds += 1
-                return try build(candidate, label: "bisect: \(candidate.count - base.count) of \(suspects.count) suspects...").ok
-            }
-            guard !limitReached, let culprit else {
-                // The base built with the lines waiting for this bisection, so they are not the cause: their mutants
-                // stay, and the limit of the suspects' bisection stops the run as it always did
-                throw RunError.stage("build", "bisect build limit (\(config.maxBisectBuilds)) reached", log: log.path)
-            }
-            let first = CompilerDiagnostic.errors(inLog: text).first.map { "\($0.path):\($0.line): \($0.message)" } ?? "build failed"
-            try recordCompileError(CompileCulprit(mutant: culprit, attribution: .bisection, detail: "found by bisection: \(first)"))
-            active.removeAll { $0.id == culprit.id }
-            progress("excluded mutant #\(culprit.id) found by bisection")
-        }
-        // Lines given up in the run that is resumed: their mutants come back from the journal as collateral, and the
-        // warning with them (its reason is in each mutant's detail)
-        if let warning = Self.resumedLineWarning(resumedLineMutants) {
-            progress("warning: " + warning.message)
-            warnings.append(warning)
-        }
-        if !unresolvedLines.isEmpty {
-            let count = unresolvedLines.reduce(0) { $0 + $1.count }
-            let places = unresolvedLines.map { "\($0.line.file):\($0.line.line)" }
-            let message = "\(count) mutants on \(unresolvedLines.count) line\(unresolvedLines.count == 1 ? "" : "s") with build errors in none of their mutated branches were removed without being examined: \(unresolvedReasons.joined(separator: "; ")) (\(places.prefix(3).joined(separator: ", "))\(places.count > 3 ? ", …" : ""))"
-            progress("warning: " + message)
-            warnings.append(RunWarning(kind: "compileErrorLineUnresolved", message: message))
-        }
-        if observationDropped > 0 {
-            warnings.append(RunWarning(kind: "infectionCheckDropped", message: "The build failed with the infection check of \(observationDropped) mutants and was repeated without it; Survived among them are reported without telling whether the tests changed the mutated value."))
-        }
-        guard let xctestrun else {
-            if config.xcode.runner == .swiftpm {
-                throw RunError.stage("build", Xcode.missingSwiftPMTestProducts(scratchPath: xcode.scratchPath), log: nil)
-            }
-            throw RunError.stage("build", "build succeeded but no .xctestrun was found under \(derivedData.path)/Build/Products", log: nil)
-        }
-
-        // A scheme with several test plans builds one .xctestrun file per plan. Which one is used must not be a silent choice
-        if !otherXctestruns.isEmpty, config.xcode.testPlan == nil {
-            let message = "The build produced \(otherXctestruns.count + 1) .xctestrun files (one per test plan of the scheme). Used: \(xctestrun.lastPathComponent) (the one written last); not used: \(otherXctestruns.map(\.lastPathComponent).joined(separator: ", ")). Name the plan with --test-plan <name>."
-            progress("warning: " + message)
-            warnings.append(RunWarning(kind: "testPlanChoice", message: message))
-        }
+        let built = try buildMutants(selected, sources: sources, removedBesidePackage: removedBesidePackage, runner: preparation)
+        for result in built.compileErrors { results[result.mutant.id] = result }
+        warnings += built.warnings
+        durations.buildSeconds += built.buildSeconds
+        durations.buildCount += built.buildCount
+        var active = built.active
+        let xctestrun = built.xctestrun
 
         // Test selection
-        var runXcode = xcode
-        var impactMapDigest: String?
-        if policy.testSelection == .auto {
-            let testPaths = (try? WorkCopy.listFiles(root: config.root, interruptedBy: stop))?.filter { $0.hasSuffix(".swift") && TestSelector.isTestPath($0) } ?? []
-            let testFiles = testPaths.compactMap { path in
-                (try? String(contentsOf: config.root.appendingPathComponent(path), encoding: .utf8)).map { (path: path, source: $0) }
-            }
-            let mutatedFiles = Array(Set(active.map(\.file))).sorted()
-            let matches = TestSelector.matches(sourceFiles: mutatedFiles, testFiles: testFiles)
-            var ids = TestSelector.identifiers(for: matches, targets: TestSelector.testTargets(xctestrun: xctestrun))
-            // The tests found for one file say nothing about another file: when a mutated file has no test file of its
-            // name, running its mutants against the tests of the other files would report them all as NotReached.
-            // Then nothing is narrowed.
-            let matched = Set(matches.map(\.sourceFile))
-            let unmatched = mutatedFiles.filter { !matched.contains($0) }
-            let rest = config.xcode.onlyTesting.isEmpty ? "all tests" : "the --only-testing tests"
-            if ids != nil, !unmatched.isEmpty {
-                ids = nil
-                let message = "--select-tests auto found no test file named after \(unmatched.prefix(5).joined(separator: ", "))\(unmatched.count > 5 ? ", … (\(unmatched.count) files)" : ""); ran \(rest) for every mutant instead of the tests found for the other files"
-                progress(message)
-                warnings.append(RunWarning(kind: "testSelectionFallback", message: message))
-            } else if let ids {
-                runXcode.options.onlyTesting = Array(Set(ids + config.xcode.onlyTesting)).sorted()
-                progress("selected tests: \(runXcode.options.onlyTesting.joined(separator: ", "))")
-            } else {
-                progress("no matching tests found; running \(rest)")
-                warnings.append(RunWarning(kind: "testSelectionFallback", message: "--select-tests auto found no tests for the mutated files; ran \(rest) instead"))
-            }
-            testSelection = RunReport.TestSelection(mode: "auto", fallback: ids == nil, onlyTesting: runXcode.options.onlyTesting,
-                                                    skipTesting: config.xcode.skipTesting.isEmpty ? nil : config.xcode.skipTesting, matches: matches,
-                                                    unmatchedFiles: unmatched.isEmpty ? nil : unmatched)
-        } else if case let .impact(mapURL) = policy.testSelection {
-            let summary = impactSelection(map: mapURL, xctestrun: xctestrun)
-            impactMapDigest = summary.mapDigest
-            if let suites = summary.suites {
-                runXcode.options.onlyTesting = suites
-                let message = "--select-tests impact: \(suites.count) suites chosen from the map of commit \(summary.commit.prefix(10)) for \(summary.changedFiles.count) changed files\(summary.newSuites.isEmpty ? "" : " (with suites the map does not know: \(summary.newSuites.joined(separator: ", ")))"). The results hold among these suites; a test outside them may still reach or detect a mutant (a full run is the reference)"
-                progress(message)
-                warnings.append(RunWarning(kind: "impactSelection", message: message))
-            } else {
-                let message = "--select-tests impact ran the whole selection: \(summary.reasons.prefix(5).joined(separator: "; "))\(summary.reasons.count > 5 ? "; … (\(summary.reasons.count) reasons)" : "")"
-                progress(message)
-                warnings.append(RunWarning(kind: "impactFallback", message: message))
-            }
-            testSelection = RunReport.TestSelection(mode: "impact", fallback: summary.suites == nil, onlyTesting: runXcode.options.onlyTesting,
-                                                    skipTesting: config.xcode.skipTesting.isEmpty ? nil : config.xcode.skipTesting, matches: [])
-            testSelection?.impact = .init(commit: summary.commit, changedFiles: summary.changedFiles, suites: summary.suites?.count,
-                                          newSuites: summary.newSuites.isEmpty ? nil : summary.newSuites, fallbackReasons: summary.reasons.isEmpty ? nil : summary.reasons)
-        } else {
-            let manual = !config.xcode.onlyTesting.isEmpty || !config.xcode.skipTesting.isEmpty
-            testSelection = RunReport.TestSelection(mode: manual ? "manual" : "all", fallback: false, onlyTesting: config.xcode.onlyTesting,
-                                                    skipTesting: config.xcode.skipTesting.isEmpty ? nil : config.xcode.skipTesting, matches: [])
-        }
-
-        // The journal holds the tests that were chosen, and what from: a run that is continued must choose the same ones
-        // from the same data, whatever the number of tests that its baseline then runs
-        let selectionRecord = TestSelectionRecord(mode: BuildTestIdentity(config: config).selection.rawValue, onlyTesting: runXcode.options.onlyTesting,
-                                                  fallback: testSelection?.fallback ?? false, mapDigest: impactMapDigest)
-        if config.resume, let refusal = TestSelectionRecord.resumeRefusal(earlier: journal.selection, now: selectionRecord, baselineRecorded: journal.baseline != nil) {
-            throw RunError.stage("resume", "the tests chosen for this run differ from those of the run being resumed (\(refusal)); its results cannot be continued. Run without --resume", log: nil)
-        }
-        if journal.selection == nil { try journal.record(selection: selectionRecord) }
-
-        #if !os(macOS)
-        // XCTest on Linux writes the lines that start and end a test to standard output: no record of which tests
-        // reach a switch can be made, and the reports must not suggest --select-tests reach
-        testSelection?.reachUnavailable = true
-        #endif
+        let chosen = try chooseTests(active: active, xctestrun: xctestrun)
+        let runXcode = chosen.xcode
+        testSelection = chosen.selection
+        warnings += chosen.warnings
 
         // If the test plan has several configurations, the tests run in every configuration for each mutant (the time is multiplied by the number of configurations)
         let configurations = Xcode.testConfigurationNames(xctestrun: xctestrun)
@@ -932,129 +577,18 @@ public final class RunSession {
                 warnings.append(RunWarning(kind: "restoreUnavailable", message: message))
             }
         }
-        let baselineTrace = tracesDirectory.appendingPathComponent("baseline.trace")
-        let baselineLog = logsDirectory.appendingPathComponent("baseline.log")
-        let baselineTestLogs = { RunProgress.testLogs(baselineLog.path, trace: self.policy.narrowsByReach ? baselineTrace.path : nil) }
-        beginPhase("baseline", hint: { RunProgress.testProgress(inLogs: baselineTestLogs())?.text("so far") })
-        progress("baseline (all mutants off, recording reached switches\(policy.narrowsByReach ? " per test" : ""))...")
-        let baselineBundle = resultsDirectory.appendingPathComponent("baseline.xcresult")
-        let baselineOutcome = try runXcode.testWithoutBuilding(
-            xctestrun: xctestrun,
-            environment: ["TEST_RUNNER_\(names.trace)": baselineTrace.path]
-                .merging(policy.narrowsByReach ? ["TEST_RUNNER_\(names.testTrace)": "1"] : [:]) { $1 },
-            resultBundle: baselineBundle, log: baselineLog, timeout: config.baselineTimeout,
-            // No limits that stop anything: only to learn how long the host takes until the first test starts, and
-            // the longest time in which no test started or ended
-            // (With --select-tests reach the test process writes its standard error, and so the lines of its tests,
-            // into the trace file from the first switch on: that file is watched too.)
-            watch: LogWatch(stallLimit: .infinity, alsoWatch: [baselineTrace.path]))
-        try stopIfInterrupted()
-        durations.baselineSeconds = baselineOutcome.duration
-        let baselineSummary = TestSummary.load(baselineBundle, interruptedBy: stop)
-        // --only-testing / --skip-testing values that match no test: xcodebuild and swift test pass over them silently.
-        // Also named when the baseline does not pass, since such a value may have left in the tests that failed. The
-        // suites of a baseline that was stopped or gave no summary are part of what would have run: then only the
-        // targets are checked
-        let filterFindings = testFilterFindings(runXcode: runXcode, xctestrun: xctestrun, baselineBundle: baselineBundle,
-                                                testCount: baselineSummary?.totalTestCount, suitesUsable: !baselineOutcome.timedOut && baselineSummary != nil,
-                                                ranCleanly: baselineOutcome.status == 0)
-        let filterNote = filterFindings.map { "\n    " + $0.message }.joined()
-        if baselineOutcome.timedOut {
-            // Not a failure of the tests: say how far it got, and what was run, so that it can be run by hand
-            let reached = RunProgress.testProgress(inLogs: baselineTestLogs())?.text("when it was stopped")
-            let commands = runXcode.testCommands(xctestrun: xctestrun, resultBundle: baselineBundle, traced: policy.narrowsByReach)
-                .map { ShellWord.command($0) }.joined(separator: " && ")
-            var message = "the run without mutants did not end within \(Self.formatDuration(config.baselineTimeout)), the limit of the baseline"
-                + (reached.map { "; \($0)" } ?? "") + ". Command (with the tool's environment variables): \(commands)"
-            let rerun = (try? Data(contentsOf: baselineLog)).map { String(decoding: $0, as: UTF8.self) }?.contains(Xcode.parallelRerunNote) ?? false
-            if runXcode.options.runner == .swiftpm, policy.narrowsByReach || rerun || !runXcode.readsXCTestLines {
-                message += ". XCTest ran with --parallel"
-                    + (policy.narrowsByReach ? " (--select-tests reach records one test at a time)"
-                        : rerun ? " (it did not pass in one process, see the log)" : "")
-                    + ", which starts a process for every test: a large XCTest suite can take many times as long as a plain `swift test`. Narrow the tests with --only-testing"
-            }
-            throw RunError.stage("baseline", message + filterNote, log: baselineLog.path)
-        }
-        guard baselineOutcome.status == 0, !baselineOutcome.timedOut, let summary = baselineSummary, summary.failedTests == 0 else {
-            let failures = Self.failureLines(baselineSummary?.failures.prefix(5) ?? [])
-            // A run of --runner swiftpm whose results give no evidence says why in its log (Xcode.unreadableNote)
-            if baselineSummary == nil, let line = (try? Data(contentsOf: baselineLog)).map { String(decoding: $0, as: UTF8.self) }?
-                .split(separator: "\n").last(where: { $0.hasPrefix(Xcode.unreadableNote) }) {
-                throw RunError.stage("baseline", "the run without mutants gives no result: " + line.dropFirst("xcmutate: ".count).replacingOccurrences(of: "; no verdict without them", with: ""), log: baselineLog.path)
-            }
-            throw RunError.stage("baseline", "tests fail with all mutants off (status \(baselineOutcome.status)\(baselineOutcome.timedOut ? ", timed out" : ""))" + failures + filterNote, log: baselineLog.path)
-        }
-        // A run with 0 tests is not treated as "passed" (e.g. when --select-tests auto or the --only-testing arguments match no test)
-        guard summary.totalTestCount > 0 else {
-            throw RunError.stage("baseline", "no tests ran (check --only-testing / --select-tests / the test plan: the selection matched no test)" + filterNote, log: baselineLog.path)
-        }
-        for finding in filterFindings {
-            progress("warning: " + finding.message)
-            warnings.append(RunWarning(kind: "testFilterUnmatched", message: finding.message))
-        }
-        let evidence = BaselineEvidence(testCount: summary.totalTestCount, passedTests: summary.passedTests, skippedTests: summary.skippedTests)
-        if config.resume, let earlier = journal.baseline {
-            guard earlier == evidence else {
-                throw RunError.stage("resume", "the baseline ran \(evidence.testCount) tests (\(evidence.skippedTests) skipped); the run being resumed ran \(earlier.testCount) (\(earlier.skippedTests) skipped). Run without --resume", log: baselineLog.path)
-            }
-        } else {
-            try journal.record(baseline: evidence)
-        }
-        // Per-test reach (--select-tests reach): build the per-mutant test selection from the record.
-        // Where the attribution is uncertain, do not narrow (run everything)
-        var selector: ReachSelector?
-        let reached: Set<Int>
-        if policy.narrowsByReach {
-            let reach = TestReach.parse((try? String(decoding: Data(contentsOf: baselineTrace), as: UTF8.self)) ?? "")
-            reached = reach.reached
-            let made = ReachSelector(reach: reach, suites: TestSuiteInfo.load(baselineBundle, interruptedBy: stop) ?? [], totalTestCount: summary.totalTestCount)
-            selector = made
-            if let mapURL = config.writeImpactMap {
-                if made.usable, let (commit, changes) = Self.commit(of: config.root, ignoring: ownPaths, configFiles: configPaths, interruptedBy: stop) {
-                    // Every mutant of each file: no changed lines only, no --only, no sample, no shard
-                    let wholeFiles = config.changedLines == nil && config.onlyKeys.isEmpty && sampling == nil && shardInfo == nil
-                    // Every test of each suite: no single tests, no skipped tests (by option or at run time), no test plan
-                    let wholeSuites = config.xcode.skipTesting.isEmpty && config.xcode.testPlan == nil && summary.skippedTests == 0
-                        && config.xcode.onlyTesting.allSatisfy { $0.split(separator: "/").count <= 2 }
-                    let map = ImpactMap.make(reach: reach, suites: made.suites, mutants: active, commit: commit.sha, dirty: commit.dirty,
-                                             wholeFiles: wholeFiles, wholeSuites: wholeSuites, generator: config.generatorOptions.settingsDescription,
-                                             testCount: summary.totalTestCount, skippedTests: summary.skippedTests)
-                    do {
-                        try FileManager.default.createDirectory(at: mapURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try JSONEncoder.sortedPretty.encode(map).write(to: mapURL)
-                        progress("impact map written: \(mapURL.path) (\(map.files.count) files, \(map.suites.count) suites, commit \(commit.sha.prefix(10))\(commit.dirty ? ", with uncommitted changes" : ""))")
-                        if commit.dirty { warnings.append(RunWarning(kind: "impactMapDirty", message: "The impact map was written from a working tree with uncommitted changes (\(Self.listed(changes))); it is filed under commit \(commit.sha.prefix(10)), which does not hold them.")) }
-                    } catch {
-                        warnings.append(RunWarning(kind: "impactMapNotWritten", message: "The impact map could not be written to \(mapURL.path): \(error)"))
-                    }
-                } else {
-                    warnings.append(RunWarning(kind: "impactMapNotWritten", message: "The impact map was not written: \(made.usable ? "the commit of the repository is not known" : "the tests that reach each mutant could not be attributed reliably")."))
-                }
-            }
-            if !made.usable {
-                warnings.append(RunWarning(kind: "reachSelectionUnavailable", message: "--select-tests reach: the tests that reach each mutant could not be attributed reliably (\(reach.reliable ? "the suites in the result bundle do not add up to the \(summary.totalTestCount) tests that ran" : "tests overlapped in the trace")); every mutant was run against the whole selection"))
-            }
-        } else {
-            reached = Trace.read(baselineTrace).reached
-        }
-        let timeout = baselineOutcome.duration * config.timeoutFactor + config.timeoutConstant
-        if runXcode.options.runner == .swiftpm, let note = (try? Data(contentsOf: baselineLog)).map { String(decoding: $0, as: UTF8.self) }?
-            .split(separator: "\n").first(where: { $0.hasPrefix(Xcode.parallelRerunNote) }) {
-            // The tests of this project do not run in one process as they are: every run uses --parallel, as before
-            progress(String(note.dropFirst("xcmutate: ".count)) + " (\(baselineLog.path))")
-        }
-        progress(String(format: "baseline passed: %d tests in %.1fs, %d of %d switches reached, timeout %.0fs",
-                        summary.totalTestCount, baselineOutcome.duration, reached.intersection(active.map(\.id)).count, active.count, timeout))
-        if let selector, selector.hasOneSuite {
-            progress("--select-tests reach: the tests are a single suite, so no mutant can be run against fewer tests than all of them; the record still finds the mutants that no test reaches (NotReached)")
-        }
-        if reached.isEmpty {
-            let selectionNote = (testSelection?.mode ?? "all") == "all" ? "" : " The tests were limited (\(testSelection?.mode ?? "")): the tests that exercise this code may not be among those that ran."
-            warnings.append(RunWarning(kind: "noReach", message: "No switch was reached in the baseline: none of the tests that ran executes the mutated code.\(selectionNote) If they do exercise it, check that the test process can write the trace file (\(baselineTrace.path))."))
-        }
-        let baseline = RunReport.Baseline(durationSeconds: baselineOutcome.duration, testCount: summary.totalTestCount,
-                                          passedTests: summary.passedTests, skippedTests: summary.skippedTests,
-                                          reachedCount: reached.count, timeoutSeconds: timeout)
+        let measured = try runBaseline(runXcode, xctestrun: xctestrun, active: active, sampling: sampling, shard: shardInfo,
+                                       testSelectionMode: testSelection?.mode, runner: preparation)
+        warnings += measured.warnings
+        durations.baselineSeconds = measured.outcome.duration
+        let baselineOutcome = measured.outcome
+        let baselineLog = measured.log
+        let baselineTrace = measured.trace
+        let baselineBundle = measured.bundle
+        let evidence = measured.evidence
+        let reached = measured.reached
+        let selector = measured.selector
+        let baseline = measured.report
 
         // Results of earlier runs (--reuse): a reached mutant that an unchanged test killed in unchanged code is not run again
         var reuseState: ReuseState?
@@ -1178,6 +712,7 @@ public final class RunSession {
             let toRun = active.filter { reached.contains($0.id) }
             // The second run at the start of a shared process: the suites of the mutants (`MutantExecutor.narrowedGate`)
             var secondRun: Double?
+            var reachedSuites: [String]?
             if config.narrowGate, let selector, selector.usable {
                 var union: Set<String> = []
                 var narrowed = !toRun.isEmpty
@@ -1185,10 +720,16 @@ public final class RunSession {
                     guard let selection = selector.selection(for: mutant.id, evenlyEvaluated: true) else { narrowed = false; break }
                     union.formUnion(selection.onlyTesting)
                 }
-                if narrowed { secondRun = timeouts.testSeconds(of: union.sorted()) }
+                if narrowed {
+                    reachedSuites = union.sorted()
+                    secondRun = timeouts.testSeconds(of: union.sorted())
+                }
             }
-            let choice = sharedProcessChoice(units: (try? SharedProcess.units(xctestrun: xctestrun, options: runXcode.options).get().count) ?? 1,
-                                             mutants: toRun.count, timeouts: timeouts, baselineSeconds: baselineOutcome.duration, secondRun: secondRun)
+            let targets = (try? SharedProcess.units(xctestrun: xctestrun, options: runXcode.options).get().map(\.blueprintName)) ?? []
+            // A suite without an identifier has no time in `suiteSeconds`: its target's tests would be undercounted
+            let suitesNamed = selector.map { $0.suites.allSatisfy { !$0.identifier.isEmpty } } ?? false
+            let choice = sharedProcessChoice(targets: targets, toRun: toRun, timeouts: timeouts, baselineSeconds: baselineOutcome.duration,
+                                             secondRun: secondRun, reachedSuites: reachedSuites, suitesNamed: suitesNamed, selector: selector)
             durations.sharedProcessChoice = choice
             sharedChosen = choice.used
             progress("--shared-process auto\((policy.processSharingOrigin == .byDefault) ? " (the default; --shared-process off: one process per mutant)" : ""): \(choice.reason)")
@@ -1307,7 +848,12 @@ public final class RunSession {
                 var leaks: [RunWarning] = []
                 for warning in warnings + executor.warnings where warning.kind == "stateLeak" && !leaks.contains(warning) { leaks.append(warning) }
                 let kept = Self.keepingLogs(of: leaks, in: journal.url.deletingLastPathComponent().appendingPathComponent("stopped-logs"))
-                try journal.record(checksStarted: executor.liveWorkers.sorted(), stateLeaks: kept)
+                // The recorded results that this run holds: a record of an earlier part that it did not use (a mutant
+                // that it found not reached, or whose result came from --reuse) is not checked by these checks (#491)
+                let standing = Set(journal.settled.compactMap { key, record in
+                    results[record.id].map { $0.mutant.key == key && $0.status == record.status && $0.reused != true } == true ? key : nil
+                })
+                try journal.record(checksStarted: executor.liveWorkers.sorted(), stateLeaks: kept, standing: standing)
             } catch {
                 let message = "The start of the last checks could not be written to the journal (\(journal.url.path)): \(error)."
                 progress("warning: " + message)
@@ -1579,6 +1125,8 @@ public final class RunSession {
                 wholeSelectionSeconds: b.wholeSelectionSeconds, wholeSelectionMutants: b.wholeSelectionMutants, wholeSelectionReasons: b.wholeSelectionReasons,
                 wholeSelectionStopped: b.wholeSelectionStopped, firstRuns: executor.firstRunCount > 0 ? executor.firstRunCount : nil,
                 firstRunDetected: executor.firstRunCount > 0 ? executor.firstRunDetected : nil,
+                unitLaunchesSkipped: executor.unitLaunchesSkipped > 0 ? executor.unitLaunchesSkipped : nil,
+                unitFallbacks: executor.unitFallbacks.isEmpty ? nil : executor.unitFallbacks,
                 ownTestsSeconds: b.ownTestsSeconds, ownTestsMutants: b.ownTestsMutants, recheckSeconds: b.recheckSeconds, recheckMutants: b.recheckMutants,
                 controlSeconds: executor.controlSeconds, finalBaselineSeconds: durations.finalBaselineSeconds, lostProcesses: b.lostProcesses,
                 otherSeconds: 0, totalSeconds: 0), phaseSeconds: phase, parallel: executor.parallelSpan.map { span in
@@ -1875,7 +1423,10 @@ public final class RunSession {
             + "on a GitHub macOS runner with three cores and seven GB, two workers finished fewer mutants in the same time than one. The verdicts are not affected."
     }
 
-    func sharedProcessChoice(units: Int, mutants: Int, timeouts: TimeoutPolicy, baselineSeconds: Double, secondRun: Double?) -> RunDurations.SharedProcessChoice {
+    func sharedProcessChoice(targets: [String], toRun: [Mutant], timeouts: TimeoutPolicy, baselineSeconds: Double, secondRun: Double?,
+                             reachedSuites: [String]?, suitesNamed: Bool, selector: ReachSelector?) -> RunDurations.SharedProcessChoice {
+        let mutants = toRun.count
+        let units = max(targets.count, 1)
         let file = config.workDirectory.appendingPathComponent("shared-process-choice.json")
         if config.resume, let data = try? Data(contentsOf: file),
            var earlier = try? JSONDecoder().decode(RunDurations.SharedProcessChoice.self, from: data) {
@@ -1886,8 +1437,47 @@ public final class RunSession {
         let launch = timeouts.startupSeconds ?? (timeouts.suiteSeconds.isEmpty ? nil : timeouts.overheadSeconds)
         // One run without mutants at the start: the tests of the whole selection
         let tests = timeouts.suiteSeconds.isEmpty ? max(baselineSeconds - (launch ?? 0), 0) : timeouts.suiteSeconds.values.reduce(0, +)
-        let choice = SharedProcessChoice.decide(mutants: mutants, launchSeconds: launch, startupRunSeconds: tests,
+        var choice = SharedProcessChoice.decide(mutants: mutants, launchSeconds: launch, startupRunSeconds: tests,
                                                 secondRunSeconds: units == 1 ? secondRun : nil, units: units)
+        // Several units: each runs only its own target's tests at its start, when the baseline's suite times say which;
+        // without them, the baseline's tests are those of all units together
+        if units > 1, timeouts.suiteSeconds.isEmpty {
+            choice = SharedProcessChoice.decide(mutants: mutants, launchSeconds: launch, allUnitsTestSeconds: tests, units: units)
+        } else if units > 1 {
+            let resolved = suitesNamed ? SharedProcessChoice.unitStarts(targets: targets, suiteSeconds: timeouts.suiteSeconds, narrowed: reachedSuites)
+                                       : (starts: nil, unresolved: "a suite of the baseline has no identifier")
+            if let starts = resolved.starts {
+                choice = SharedProcessChoice.decide(mutants: mutants, launchSeconds: launch, starts: starts, narrowed: reachedSuites != nil)
+            } else if let why = resolved.unresolved {
+                choice.reason += "; each unit is charged all selected tests, since the tests of each unit's target are not known: \(why)"
+            }
+        }
+        // An earlier report: what each mutant costs in each mode, with the chance that it is detected (#539)
+        if let verdicts = config.earlierVerdicts, let launch, launch > 0 {
+            // All selected tests of all units together: each unit's own target, when the suite times say which
+            var whole: Double?
+            if units == 1 || timeouts.suiteSeconds.isEmpty {
+                whole = tests
+            } else if suitesNamed, let starts = SharedProcessChoice.unitStarts(targets: targets, suiteSeconds: timeouts.suiteSeconds, narrowed: nil).starts {
+                whole = starts.reduce(0) { $0 + $1.firstSeconds }
+            }
+            let chances = toRun.map { verdicts.chance(key: $0.key) }
+            let unknown = chances.filter { $0 == nil }.count
+            if let whole, unknown == 0, !toRun.isEmpty {
+                let times = SharedProcessChoice.UnitTimes(targets: targets, wholeSeconds: whole, suiteSeconds: timeouts.suiteSeconds)
+                let costs = zip(toRun, chances).map { mutant, chance in
+                    times.cost(alone: selector?.selection(for: mutant.id)?.onlyTesting, shared: selector?.selection(for: mutant.id, evenlyEvaluated: true)?.onlyTesting,
+                               launchSeconds: launch, chance: chance ?? 0)
+                }
+                if let counted = SharedProcessChoice.decide(costs: costs, earlier: choice, trustSurvivors: policy.trustSharedSurvivors, source: verdicts.source) {
+                    choice = counted
+                }
+            } else if unknown > 0 {
+                choice.reason += "; detections are not counted: the earlier report \(verdicts.source) has no verdict for \(unknown) of the mutants, and fewer than \(SharedProcessChoice.EarlierVerdicts.minimumVerdicts) verdicts of their files or in all to take a share from"
+            } else if whole == nil {
+                choice.reason += "; detections are not counted: the tests of each unit's target are not known"
+            }
+        }
         if let data = try? JSONEncoder().encode(choice) { try? data.write(to: file) }
         return choice
     }
@@ -2228,7 +1818,8 @@ public final class RunSession {
     /// (collateral, not examined). 1, and 2 with the line's only mutant, are `.direct`. 2 with several mutants and none
     /// pinpointed is returned in `lines`: the caller bisects among them (`bisectLines`). (The compiler can put a mutant's own error outside its branch, on the switch
     /// around it, and a statement or case removal has no branch to pinpoint. When a mutation elsewhere made the line
-    /// fail instead, that mutant keeps a CompileError it was not shown to have; the next build fails again without it, #406.)
+    /// fail instead: such a culprit is returned with `unconfirmedLines`, and the caller confirms it or makes it
+    /// collateral with later builds, #406.)
     /// On a line where another error is in a mutant's branch, an error outside the branches removes nothing: it may
     /// follow from that mutant, and the next build decides. A `.direct` attribution replaces a collateral one that
     /// another diagnostic gave the same mutant, so that the order of the errors in the log does not matter. A whole file is never removed at once
@@ -2283,10 +1874,25 @@ public final class RunSession {
                 unpinpointedLines.append(UnpinpointedLine(file: relative, line: diagnostic.line, mutants: covering, description: description))
                 continue
             }
-            // (A pinpointed error replaces a collateral attribution of the same mutant: the error is in its own branch. The
-            // rule of the only mutant on the line does not: the error may come from what removed the others)
-            for m in (pinpointed.isEmpty ? onLine : pinpointed) where culprits[m.id] == nil || (!pinpointed.isEmpty && culprits[m.id]?.attribution.isCollateral == true) {
-                culprits[m.id] = CompileCulprit(mutant: m, attribution: .direct, detail: description)
+            // The line's only mutant, with the error in none of its branches: the compiler often puts a mutant's own
+            // error on the switch around it, but a mutation elsewhere can make this line fail too. It stays unconfirmed
+            // until a build without it (#406). A pinpointed error confirms it
+            let unconfirmed: Set<String> = pinpointed.isEmpty ? ["\(relative):\(diagnostic.line)"] : []
+            for m in (pinpointed.isEmpty ? onLine : pinpointed) {
+                guard let current = culprits[m.id] else {
+                    culprits[m.id] = CompileCulprit(mutant: m, attribution: .direct, detail: description, unconfirmedLines: unconfirmed)
+                    continue
+                }
+                // (A pinpointed error replaces a collateral attribution of the same mutant: the error is in its own
+                // branch. The rule of the only mutant on the line does not: the error may come from what removed the others)
+                if current.attribution.isCollateral {
+                    if !pinpointed.isEmpty { culprits[m.id] = CompileCulprit(mutant: m, attribution: .direct, detail: description) }
+                    continue
+                }
+                // Already direct: a pinpointed error confirms it; another unconfirmed line is watched too
+                if current.unconfirmedLines.isEmpty { continue }
+                if unconfirmed.isEmpty { culprits[m.id] = CompileCulprit(mutant: m, attribution: .direct, detail: description) }
+                else { culprits[m.id]?.unconfirmedLines.formUnion(unconfirmed) }
             }
         }
         // Lines that share a mutant (one that spans several lines) are one group for bisection, so that each mutant is
@@ -2320,6 +1926,24 @@ public final class RunSession {
         return (culprits.values.sorted { $0.mutant.id < $1.mutant.id }, suspects.values.sorted { $0.id < $1.id }, lines)
     }
 
+    /// What the log of a failed build without the suspects says while lines wait for their bisection (#518).
+    enum FailedBaseReading: Equatable {
+        /// No compiler error (a crash of the compiler, a full disk, a failed script phase): it says nothing about the
+        /// mutants in the build, and the run stops as for any build that fails without compiler errors
+        case withoutCompilerErrors
+        /// Mutants of the build that it pins: they go first, as collateral, and the lines stay in the build
+        case pinned([CompileCulprit])
+        /// Compiler errors that pin no mutant: the lines go as collateral
+        case nothingPinned
+    }
+
+    static func readingFailedBase(_ log: String, base: [Mutant], lines: [UnpinpointedLine], root: URL,
+                                  analyze: (String) -> [CompileCulprit]) -> FailedBaseReading {
+        guard !CompilerDiagnostic.errors(inLog: log).isEmpty else { return .withoutCompilerErrors }
+        let pinned = pinnedOutside(in: log, base: base, lines: lines, root: root, analyze: analyze)
+        return pinned.isEmpty ? .nothingPinned : .pinned(pinned)
+    }
+
     /// The mutants of `base` that the log of a failed build of `base` pins (`analyze`, as `analyzeCompileErrors` reads a
     /// log): first without the errors on `lines`, whose own mutants are not in that build, so that nothing of `base`
     /// covers them; when that pins none, with them (a mutant of their declaration that changes what they use). That
@@ -2347,6 +1971,84 @@ public final class RunSession {
             guard path.hasPrefix(rootPath) else { return true }
             return !places.contains("\(path.dropFirst(rootPath.count)):\(diagnostic.line)")
         }.joined(separator: "\n")
+    }
+
+    /// The only mutants of lines that were removed with others for errors in none of their branches, after the build
+    /// without them passed (#406). `build` builds the mutants of that build plus the given ones and says whether it
+    /// passes. All of them together first: when that passes, they compile. Otherwise they are added back one at a
+    /// time; one that fails is built with nothing else added: it fails, a CompileError of its own (`.direct`); it
+    /// builds, its error needs mutants put back before it, and it goes as collateral. A mutant is counted as examined
+    /// only on a build that differs from one that passes by that mutant alone. At most `budget` builds; what is left
+    /// then goes as collateral. `lastBuilt`: the last build was the one with every mutant of `compiling`, and passed;
+    /// when no build is made here, that is the build without them that passed, so its products are tested (#544).
+    static func confirmRemovedTogether(_ pending: [CompileCulprit], budget: Int, build: ([Mutant]) throws -> Bool) rethrows
+        -> (direct: [CompileCulprit], compiling: [Mutant], collateral: [CompileCulprit], builds: Int, lastBuilt: Bool) {
+        var direct: [CompileCulprit] = [], compiling: [Mutant] = [], collateral: [CompileCulprit] = []
+        var builds = 0
+        var lastBuilt = false
+        func limit(_ culprit: CompileCulprit) -> CompileCulprit {
+            CompileCulprit(mutant: culprit.mutant, attribution: .line,
+                           detail: "excluded as the only mutant of its line together with other mutants, and not checked without them (the limit of bisect builds, --max-bisect-builds, was reached): \(culprit.detail)")
+        }
+        guard !pending.isEmpty else { return ([], [], [], 0, true) }
+        guard builds < budget else { return ([], [], pending.map(limit), 0, true) }
+        builds += 1
+        if try build(pending.map(\.mutant)) { return ([], pending.map(\.mutant), [], builds, true) }
+        // (With one, that build was the base and this mutant alone)
+        if pending.count == 1 { return ([CompileCulprit(mutant: pending[0].mutant, attribution: .direct, detail: pending[0].detail)], [], [], builds, false) }
+        for (index, culprit) in pending.enumerated() {
+            // (The last build, when it passed, is still the one with every mutant of `compiling`)
+            guard builds < budget else { collateral += pending[index...].map(limit); break }
+            builds += 1
+            if try build(compiling + [culprit.mutant]) {
+                compiling.append(culprit.mutant)
+                lastBuilt = true
+                continue
+            }
+            lastBuilt = false
+            if compiling.isEmpty {
+                direct.append(CompileCulprit(mutant: culprit.mutant, attribution: .direct, detail: culprit.detail))
+                continue
+            }
+            guard builds < budget else { collateral.append(limit(culprit)); continue }
+            builds += 1
+            if try build([culprit.mutant]) {
+                collateral.append(CompileCulprit(mutant: culprit.mutant, attribution: .line,
+                                                 detail: "excluded as the only mutant of its line together with other mutants: it builds without them, but not with those that compile (the error needs several of them together): \(culprit.detail)"))
+            } else {
+                direct.append(CompileCulprit(mutant: culprit.mutant, attribution: .direct, detail: culprit.detail))
+            }
+        }
+        return (direct, compiling, collateral, builds, lastBuilt)
+    }
+
+    /// Whether the build that passes differs from the failed one (`before`: its number of mutants and its comparisons)
+    /// by one removed mutant alone: then that mutant was the cause of the failure.
+    static func confirmedAlone(before: (active: Int, observing: Set<Int>)?, active: Int, observing: Set<Int>) -> Bool {
+        guard let before else { return false }
+        return active == before.active - 1 && observing == before.observing
+    }
+
+    /// Unconfirmed culprits after a build without them failed on `failingLines`: those whose line fails again become
+    /// collateral (`.line`, not examined); the others stay unconfirmed.
+    static func revisit(_ unconfirmed: [CompileCulprit], failingLines: Set<String>) -> (collateral: [CompileCulprit], kept: [CompileCulprit]) {
+        var collateral: [CompileCulprit] = []
+        var kept: [CompileCulprit] = []
+        for culprit in unconfirmed {
+            guard let line = culprit.unconfirmedLines.sorted().first(where: { failingLines.contains($0) }) else { kept.append(culprit); continue }
+            collateral.append(CompileCulprit(mutant: culprit.mutant, attribution: .line,
+                                             detail: "excluded as the only mutant on line \(line), but the build still fails on that line without it (the error may come from another mutant): \(culprit.detail)"))
+        }
+        return (collateral, kept)
+    }
+
+    /// The places ("file:line", relative to the sources) of the errors in a build log.
+    func errorLines(inLog log: String) -> Set<String> {
+        let root = sourceDirectory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        return Set(CompilerDiagnostic.errors(inLog: log).compactMap { diagnostic in
+            let path = URL(fileURLWithPath: diagnostic.path).standardizedFileURL.resolvingSymlinksInPath().path
+            return path.hasPrefix(root) ? "\(path.dropFirst(root.count)):\(diagnostic.line)" : nil
+        })
     }
 
     /// The warning for the mutants of lines given up in the run that is resumed (nil when there are none).

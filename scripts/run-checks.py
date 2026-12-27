@@ -84,6 +84,7 @@ CHECKS = {
     "fixture-one-process": (fixture("fixture-one-process"), 75),
     "fixture-units": (units("fixture-units"), 15),
     "fixture-units-shared": (units("fixture-units-shared", "--shared-process"), 15),
+    "fixture-unit-order": (dict(command=["scripts/verify-fixture-unit-order.sh", "{udid}"], simulator=True, xcodegen=True), 25),
     "fixture-crash-reports": (fixture("fixture-crash-reports", "--shared-process", "--remove-crash-reports"), 20),
     "fixture-restore": (fixture("fixture-restore", "--confirm-kills", "restore"), 75),
     "fixture-guards": (dict(command=["scripts/verify-fixture-guards.sh", "{udid}"], simulator=True, xcodegen=True), 70),
@@ -102,6 +103,7 @@ CHECKS = {
     "time-limit": (dict(command=["scripts/verify-time-limit.sh"]), 15),
     "impact": (dict(command=["scripts/verify-impact.sh"]), 10),
     "test-scope": (dict(command=["scripts/verify-test-scope.sh"]), 5),
+    "ios-test-scope": (dict(command=["scripts/verify-ios-test-scope.sh", "{udid}"], simulator=True, xcodegen=True), 20),
     "retry-unresolved": (dict(command=["scripts/verify-retry-unresolved.sh"]), 5),
     "init": (dict(command=["scripts/verify-init.sh"]), 10),
     "init-fixture": (dict(command=None, simulator=True, xcodegen=True), 20),
@@ -173,6 +175,16 @@ def survived_keys(out=None):
     """The stable keys of the Survived mutants of self-mutation's report, in its order (empty without a report)."""
     report = self_mutation_report(out) or {"results": []}
     return [r["mutant"]["key"] for r in report["results"] if isinstance(r, dict) and r.get("status") == "Survived"
+            and isinstance(r.get("mutant"), dict) and isinstance(r["mutant"].get("key"), str)]
+
+
+def not_reached_keys(out=None):
+    """The stable keys of the NotReached mutants of self-mutation's report, or None without a report: a test that a
+    pull request adds after the run may reach them (release-readiness.py, #542)."""
+    report = self_mutation_report(out)
+    if report is None:
+        return None
+    return [r["mutant"]["key"] for r in report["results"] if isinstance(r, dict) and r.get("status") == "NotReached"
             and isinstance(r.get("mutant"), dict) and isinstance(r["mutant"].get("key"), str)]
 
 
@@ -959,6 +971,9 @@ def write_record(record, name, status, start, minutes, line, before, interrupted
             killed = killed_tests()
             if killed is not None:
                 entry["killed"] = killed
+            not_reached = not_reached_keys()
+            if not_reached is not None:
+                entry["notReached"] = not_reached
     os.makedirs(OUT, exist_ok=True)
     with open(RELEASE_RESULTS, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, sort_keys=True) + "\n")

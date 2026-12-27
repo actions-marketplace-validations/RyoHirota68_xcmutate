@@ -78,10 +78,12 @@ CHECKS = {
     "links": ("swift test --filter DocumentationLinkTests (the links of every Markdown file)", "ci"),
     "publish-release": ("scripts/verify-publish-release.py", "ci"),
     "assemble-release": ("scripts/verify-assemble-release.py", "ci"),
+    "benchmark-report": ("scripts/verify-benchmark-report.py", "ci"),
     "fixture": ("scripts/verify-fixture.sh <UDID> --select-tests reach --shared-process", "run"),
     "fixture-one-process": ("scripts/verify-fixture.sh <UDID>", "run"),
     "fixture-units": ("scripts/verify-fixture-units.sh <UDID>", "run"),
     "fixture-units-shared": ("scripts/verify-fixture-units.sh <UDID> --shared-process", "run"),
+    "fixture-unit-order": ("scripts/verify-fixture-unit-order.sh <UDID>", "run"),
     "fixture-crash-reports": ("scripts/verify-fixture.sh <UDID> --shared-process --remove-crash-reports", "run"),
     "fixture-restore": ("scripts/verify-fixture.sh <UDID> --confirm-kills restore", "run"),
     "fixture-guards": ("scripts/verify-fixture-guards.sh <UDID>", "run"),
@@ -100,6 +102,7 @@ CHECKS = {
     "time-limit": ("scripts/verify-time-limit.sh", "run"),
     "impact": ("scripts/verify-impact.sh", "run"),
     "test-scope": ("scripts/verify-test-scope.sh", "run"),
+    "ios-test-scope": ("scripts/verify-ios-test-scope.sh <UDID>", "run"),
     "retry-unresolved": ("scripts/verify-retry-unresolved.sh", "run"),
     "init": ("scripts/verify-init.sh", "run"),
     "init-fixture": ("xcmutate init on a copy of Fixtures/SampleApp with a simulator of your own", "run"),
@@ -142,8 +145,8 @@ SHARED_PROCESSES = [
     "Sources/MutatorRunner/SharedProcess*.swift", "Sources/MutatorRunner/SimulatorWorkers.swift",
     "Sources/MutatorRunner/DestinationBoot.swift", "Sources/MutatorRunner/MutantExecutor.swift",
     "Sources/MutatorRunner/Xcode.swift", "Sources/MutatorRunner/SimulatorCheck.swift",
-    "scripts/verify-fixture-units.sh", "scripts/verify-direct-workers.sh",
-    "Fixtures/SampleApp/SampleAppUnit*", "Fixtures/SampleApp/*.xctestplan",
+    "scripts/verify-fixture-units.sh", "scripts/verify-direct-workers.sh", "scripts/verify-fixture-unit-order.sh",
+    "Fixtures/SampleApp/SampleAppUnit*", "Fixtures/SampleApp/*.xctestplan", "Fixtures/SampleApp/SampleApp/Units/*",
 ]
 RUN_ORDER = [
     "Sources/MutatorRunner/RunSession.swift", "Sources/MutatorRunner/MutantExecutor.swift",
@@ -169,9 +172,9 @@ RUN_ROW = ("What a run does: operators, embedding, verdicts, test selection, the
 
 # The checks that take long on a runner (most of them a simulator and an hour or more): only for a change that can
 # change a verdict or what a run does, never for a change of messages or comments only
-LONG = {"fixture", "fixture-one-process", "fixture-units", "fixture-units-shared", "fixture-crash-reports",
+LONG = {"fixture", "fixture-one-process", "fixture-units", "fixture-units-shared", "fixture-unit-order", "fixture-crash-reports",
         "fixture-restore", "fixture-guards", "generated-programs", "public-corpus", "self-mutation", "muter",
-        "muter-shared", "compare-reports", "measure-load"}
+        "muter-shared", "compare-reports", "measure-load", "ios-test-scope"}
 # What a change of comments and of the text of help and progress lines alone does not get: the long checks, and the
 # regressions, which compare the JSON report of each fixture with its expected.json (the text of warnings and errors,
 # which a report can hold, is code)
@@ -221,8 +224,8 @@ RULES = [
      VERDICT_WORDS + ["selectTests", "TestSelection"], ["muter"]),
     ("Shared processes, starting test hosts, workers",
      SHARED_PROCESSES, ["sharedProcess", "SharedProcess", "launchDirectly", "workers", "Workers", "testHost"],
-     ["fixture-one-process", "fixture", "fixture-units", "fixture-units-shared", "muter", "muter-shared",
-      "compare-reports"]),
+     ["fixture-one-process", "fixture", "fixture-units", "fixture-units-shared", "fixture-unit-order", "muter",
+      "muter-shared", "compare-reports"]),
     ("The order of runs, the runs without mutants, timeouts (anything whose cost grows with the length of the tests)",
      RUN_ORDER, ["timeout", "Timeout", "control", "Control", "baseline", "Baseline"],
      ["measure-load"]),
@@ -249,8 +252,8 @@ RULES = [
       "Fixtures/Impact/*", ".github/workflows/verify-ios-impact.yml"], ["impact", "Impact"], ["impact"]),
     ("`test-scope`, `compare`",
      ["Sources/MutatorRunner/TestScope.swift", "Sources/MutatorRunner/DetectionComparison.swift",
-      "Sources/xcmutate/TestOnlyCommands.swift", "scripts/verify-test-scope.sh"], ["testScope", "TestScope"],
-     ["test-scope"]),
+      "Sources/xcmutate/TestOnlyCommands.swift", "scripts/verify-test-scope.sh", "scripts/verify-ios-test-scope.sh"],
+     ["testScope", "TestScope"], ["test-scope", "ios-test-scope"]),
     ("`--retry-unresolved`",
      ["Sources/MutatorRunner/RetryUnresolved.swift", "scripts/verify-retry-unresolved.sh"],
      ["retryUnresolved", "RetryUnresolved", "retryingGaps"], ["retry-unresolved"]),
@@ -263,6 +266,10 @@ RULES = [
      ["fixture-restore"]),
     ("`examples/ci.sh`, `examples/ci-services/`",
      ["examples/ci.sh", "examples/ci-services/*", "scripts/verify-ci-services.sh"], [], ["ci-services"]),
+    # verify-ios-test-scope.sh runs the action's comparison on an iOS app, from a copy of the fixture's local package
+    ("The comparison of `test-only-pull-requests` on an iOS app",
+     ["action/compare-tests.py", "action/comparison-gate.sh", "Fixtures/SampleApp/Packages/SampleKit/Package.swift"], [],
+     ["ios-test-scope"]),
     ("`action.yml`, `action/`, `examples/`",
      ["action.yml", "action/*", "examples/*", "scripts/verify-action.sh", "scripts/verify-action-compare.sh",
       "scripts/verify-action-gate.py", "scripts/verify-action-scope.py"], [],
@@ -276,6 +283,9 @@ RULES = [
     ("`Fixtures/SampleApp`",
      ["Fixtures/SampleApp/*", "scripts/verify-fixture.sh", "scripts/build-fixture.sh", "scripts/compare-fixture.py"],
      [], ["swift-test", "fixture"]),
+    ("`scripts/benchmark-xcmutate.sh`, `scripts/benchmark/`, `Fixtures/Benchmark`",
+     ["scripts/benchmark-xcmutate.sh", "scripts/benchmark/*", "scripts/verify-benchmark-report.py",
+      "Fixtures/Benchmark/*"], [], ["benchmark-report"]),
 ]
 
 RELEASE_SCRIPT_ROW = "a changed check of the release"

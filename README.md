@@ -74,7 +74,7 @@ xcrun simctl boot "iPhone 17 Pro"    # a simulator from xcrun simctl list device
 xcmutate init --destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
 
-`init` finds the workspace, project or package, its scheme and its unit-test targets. It runs a sample of mutants (10 by default) with one test process per mutant and in the faster modes, and writes `xcmutate.yml` with a `run` object and the profiles `pr` and `nightly`. A faster mode goes into a profile only when it gave the same verdicts as one process per mutant and took less time per mutant; otherwise the file turns shared processes off (`sharedProcess: false`). On a large app this takes several minutes or more. [docs/usage.md](docs/usage.md#init) says what it writes, what to change for CI, and what its messages mean when it stops.
+`init` finds the workspace, project or package, its scheme and its unit-test targets. It runs a sample of mutants (10 by default) with one test process per mutant and in the faster modes, and writes `xcmutate.yml` with a `run` object and the profiles `pr` and `nightly`. A faster mode goes into a profile only when it gave the same result for every mutant of the sample as one process per mutant and took less time per mutant. Otherwise the file turns shared processes off (`sharedProcess: false`), and the profiles keep `selectTests: reach` only when a third trial of that selection alone passed the same test; else every mutant runs all tests. On a large app this takes several minutes or more. [docs/usage.md](docs/usage.md#init) says what it writes, what to change for CI, and what its messages mean when it stops.
 
 A coding agent can do this setup with you: ask it once to set up xcmutate for the repository, then ask "Are this PR's tests sufficient?" for each pull request ([below](#let-a-coding-agent-close-the-gaps), [docs/agent-integration.md](docs/agent-integration.md#set-up-once-then-review-pull-requests)).
 
@@ -191,7 +191,7 @@ Muter is the better choice if you want a tool with a longer history, need UI tes
 | [CI](docs/ci.md) | The GitHub Action, example workflows, a shell script, time budgets |
 | [How it works](docs/how-it-works.md) | Design goals, the instrumentation, the self-checks |
 | [Verification](docs/verification.md) | What each verdict needs, and what the verdicts are checked against |
-| [Comparison](docs/comparison.md) | How the tool differs from Muter, with sources |
+| [Comparison](docs/comparison.md) | How the tool differs from Muter and swift-mutation-testing, with sources |
 | [Agents](docs/agent-integration.md) | The prompt, the guide (`agent-guide`), the files that `agent-guide --install` writes, and the report for coding agents |
 | [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md) | Building, the checks to run for a change; changes per version |
 

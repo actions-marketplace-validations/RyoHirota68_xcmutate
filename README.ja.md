@@ -76,7 +76,7 @@ xcrun simctl boot "iPhone 17 Pro"    # シミュレータは xcrun simctl list d
 xcmutate init --destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
 
-`init` は、ワークスペース・プロジェクト・パッケージと、そのスキーム、ユニットテストのターゲットを見つけます。続けて少数のミュータント（既定は 10 個）を、ミュータントごとに1つのテストプロセスで実行する方式と速い方式で試し、`run` と、プロファイル `pr`・`nightly` を `xcmutate.yml` に書きます。速い方式は、ミュータントごとに1つのプロセスで実行したときと同じ判定を出し、ミュータント1個あたりの時間が短かったときだけプロファイルに入ります。そうでないときは、共有プロセスを使わない設定（`sharedProcess: false`）を書きます。大きなアプリでは数分以上かかります。何を書くか、CI では何を変えるか、止まったときのメッセージの意味は [docs/usage.md](docs/usage.md#init) にあります。
+`init` は、ワークスペース・プロジェクト・パッケージと、そのスキーム、ユニットテストのターゲットを見つけます。続けて少数のミュータント（既定は 10 個）を、ミュータントごとに1つのテストプロセスで実行する方式と速い方式で試し、`run` と、プロファイル `pr`・`nightly` を `xcmutate.yml` に書きます。速い方式は、試したミュータントのすべてでミュータントごとに1つのプロセスで実行したときと同じ結果を出し、ミュータント1個あたりの時間が短かったときだけプロファイルに入ります。そうでないときは、共有プロセスを使わない設定（`sharedProcess: false`）を書きます。プロファイルの `selectTests: reach` は、その選び方だけを試す3つ目の試しが同じ条件を満たしたときだけ残し、満たさなければミュータントごとにすべてのテストを実行します。大きなアプリでは数分以上かかります。何を書くか、CI では何を変えるか、止まったときのメッセージの意味は [docs/usage.md](docs/usage.md#init) にあります。
 
 この設定はコーディングエージェントと一緒に進めることもできます。リポジトリへの xcmutate の設定を一度頼み、その後は PR ごとに「このPRのテスト十分？」と聞きます（[下](#コーディングエージェントに抜けを埋めさせる)、[docs/agent-integration.md](docs/agent-integration.md#set-up-once-then-review-pull-requests)）。
 
@@ -193,7 +193,7 @@ Swift のミューテーションテストツールとしては [Muter](https://
 | [CI](docs/ci.md) | GitHub Action、ワークフローの例、シェルスクリプト、時間の予算 |
 | [How it works](docs/how-it-works.md) | 設計の目標、埋め込みの仕組み、自己検査 |
 | [Verification](docs/verification.md) | 各判定に必要な条件と、判定を何と突き合わせて確かめているか |
-| [Comparison](docs/comparison.md) | Muter との違いと、その根拠 |
+| [Comparison](docs/comparison.md) | Muter・swift-mutation-testing との違いと、その根拠 |
 | [Agents](docs/agent-integration.md) | プロンプト、手順（`agent-guide`）、`agent-guide --install` が書き出すファイル、コーディングエージェント向けのレポート |
 | [Contributing](CONTRIBUTING.md)、[Changelog](CHANGELOG.md) | ビルドの方法と、変更ごとに実行する確認。版ごとの変更 |
 

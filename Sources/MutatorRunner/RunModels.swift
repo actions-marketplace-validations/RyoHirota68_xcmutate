@@ -174,6 +174,13 @@ public struct RunDurations: Codable, Sendable {
         /// (Absent from reports of earlier versions.)
         public var firstRuns: Int? = nil
         public var firstRunDetected: Int? = nil
+        /// With several test targets of one configuration, of the runs alone against all tests made one target after
+        /// another (a process per target, stopped at the first target whose tests fail with the mutant evaluated there):
+        /// the targets not launched because an earlier one detected the mutant, and the runs that gave no verdict and
+        /// were made under `xcodebuild` instead, by reason (`no result`, `test count`, `unclear failure`,
+        /// `not activated`). (Absent when there were none, and from reports of earlier versions.)
+        public var unitLaunchesSkipped: Int? = nil
+        public var unitFallbacks: [String: Int]? = nil
         /// Mutants run by themselves against their own narrowed tests (after a crash or a hang of a shared process,
         /// for a confirmation, or without shared processes).
         public var ownTestsSeconds: Double
@@ -228,6 +235,20 @@ public struct RunDurations: Codable, Sendable {
             return result
         }
 
+        /// What the runs one test target after another saved and where they went to `xcodebuild`, for `line`.
+        var unitNote: String {
+            var words: [String] = []
+            if let skipped = unitLaunchesSkipped, skipped > 0 {
+                words.append("\(skipped) test target launch\(skipped == 1 ? "" : "es") skipped after a detection in an earlier target")
+            }
+            if let fallbacks = unitFallbacks, !fallbacks.isEmpty {
+                let total = fallbacks.values.reduce(0, +)
+                let reasons = fallbacks.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map { "\($0.value) \($0.key)" }
+                words.append("\(total) run\(total == 1 ? "" : "s") one target after another made again under xcodebuild (\(reasons.joined(separator: ", ")))")
+            }
+            return words.map { "; " + $0 }.joined()
+        }
+
         /// The breakdown in one line, the largest parts first; parts of no time are left out.
         public var line: String {
             func time(_ seconds: Double) -> String {
@@ -243,7 +264,7 @@ public struct RunDurations: Codable, Sendable {
             }
             var parts: [(Double, String)] = [
                 (startupRunSeconds, "runs without mutants at the start of shared processes \(time(startupRunSeconds)) (\(startupRunProcesses))"),
-                (wholeSelectionSeconds, "mutants run alone against all tests \(time(wholeSelectionSeconds)) (\(wholeSelectionMutants)\(reasons.isEmpty ? "" : ": " + reasons.joined(separator: ", "))\(wholeSelectionStopped > 0 ? "; \(wholeSelectionStopped) stopped at the first failing test" : "")\((firstRuns ?? 0) > 0 ? "; \(firstRuns ?? 0) ran first the suites that detected mutants of their declaration, which detected \(firstRunDetected ?? 0)" : ""))"),
+                (wholeSelectionSeconds, "mutants run alone against all tests \(time(wholeSelectionSeconds)) (\(wholeSelectionMutants)\(reasons.isEmpty ? "" : ": " + reasons.joined(separator: ", "))\(wholeSelectionStopped > 0 ? "; \(wholeSelectionStopped) stopped at the first failing test" : "")\((firstRuns ?? 0) > 0 ? "; \(firstRuns ?? 0) ran first the suites that detected mutants of their declaration, which detected \(firstRunDetected ?? 0)" : "")\(unitNote))"),
                 (ownTestsSeconds, "mutants run alone against their own tests \(time(ownTestsSeconds)) (\(ownTestsMutants)\(lostProcesses > 0 ? "; \(lostProcesses) shared process\(lostProcesses == 1 ? "" : "es") lost to crashes or hangs" : ""))"),
                 (recheckSeconds, "rechecks against all tests \(time(recheckSeconds)) (\(recheckMutants))"),
                 (controlSeconds, "runs without mutants between mutants \(time(controlSeconds))"),
@@ -352,6 +373,28 @@ public struct RunDurations: Codable, Sendable {
         public var units: Int
         /// The choice and its reason in one sentence.
         public var reason: String
+        /// True: `startupRunSeconds` and `secondRunSeconds` are sums over the units: each unit's own target's tests
+        /// (`SharedProcessChoice.unitStarts`), or, without suite times, the baseline's tests of all units together.
+        /// Nil: each unit was charged the whole selection (one unit, a choice written by an earlier version, or
+        /// suite times that could not be put in the units' targets).
+        public var perUnit: Bool?
+        /// With an earlier report (`--baseline-report`): how many of the mutants it expects to be detected, added over
+        /// their chances (`SharedProcessChoice.EarlierVerdicts`). Nil: the choice did not count detections.
+        public var expectedDetections: Double?
+        /// With `expectedDetections`: what shared processes were expected to save on the mutants, against the start
+        /// (`SharedProcessChoice.decide(costs:earlier:trustSurvivors:source:)`).
+        public var savingSeconds: Double?
+
+        public init(used: Bool, mutants: Int, launchSeconds: Double, startupRunSeconds: Double, secondRunSeconds: Double?, units: Int, reason: String, perUnit: Bool? = nil) {
+            self.used = used
+            self.mutants = mutants
+            self.launchSeconds = launchSeconds
+            self.startupRunSeconds = startupRunSeconds
+            self.secondRunSeconds = secondRunSeconds
+            self.units = units
+            self.reason = reason
+            self.perUnit = perUnit
+        }
     }
 
     public struct SharedProcessStatistics: Codable, Sendable {
@@ -899,12 +942,13 @@ public struct RunReport: Codable, Sendable {
 /// Why a failed build put a mutant down as a CompileError. It is recorded with the mutant (the journal keeps it for
 /// `--resume`), so that what counts as examined never depends on the wording of the detail.
 public enum CompileAttribution: String, Codable, Sendable {
-    /// A diagnostic in the mutant's own mutated branch, or on a line where it is the only mutant: the mutant itself
-    /// does not compile.
+    /// A diagnostic in the mutant's own mutated branch, or on a line where it is the only mutant and the build without
+    /// it no longer fails there: the mutant itself does not compile.
     case direct
     /// A diagnostic on a line with several mutants but in none of their mutated branches, and the bisection among
     /// them could not be finished (`--max-bisect-builds`, or the build failed without them): the rest of the line was
-    /// removed, innocent ones possibly among them, so they were not examined (`MutantResult.collateral`).
+    /// removed, innocent ones possibly among them, so they were not examined (`MutantResult.collateral`). Also the only
+    /// mutant of a line whose error was in none of its branches, when the build without it failed on that line again.
     case line
     /// A diagnostic in the mutant's declaration but on no mutated line: every mutant of the declaration was removed,
     /// innocent ones among them (`MutantResult.collateral`). They were not examined.
@@ -931,6 +975,10 @@ struct CompileCulprit: Equatable {
     var mutant: Mutant
     var attribution: CompileAttribution
     var detail: String
+    /// A `.direct` culprit that is the only mutant on the lines of errors in none of its branches ("file:line"): it is
+    /// not shown to be the cause until a build without it, and with nothing else changed, passes (#406). Empty when
+    /// confirmed.
+    var unconfirmedLines: Set<String> = []
 }
 
 /// `--shard k/n`: which share a mutant belongs to.
