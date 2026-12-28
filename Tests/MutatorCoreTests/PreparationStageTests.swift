@@ -32,6 +32,8 @@ import Testing
         var summary: TestSummary? = Fake.passed(3)
         var suites: [TestSuiteInfo]?
         var trace = "R 0\nA 1\n"
+        /// The trace is added to what the file holds, as the helper appends its lines, instead of replacing it.
+        var appendsTrace = false
         var testLog = ""
         /// Called during each run of the tests, after its log was written.
         var duringTests: () -> Void = {}
@@ -62,7 +64,10 @@ import Testing
         func testWithoutBuilding(_ xcode: Xcode, xctestrun: URL, environment: [String: String], resultBundle: URL, log: URL,
                                  timeout: TimeInterval?, watch: LogWatch?) throws -> ProcessOutcome {
             environments.append(environment)
-            if let path = environment["TEST_RUNNER_\(session.names.trace)"] { try trace.write(toFile: path, atomically: true, encoding: .utf8) }
+            if let path = environment["TEST_RUNNER_\(session.names.trace)"] {
+                let earlier = appendsTrace ? (try? String(contentsOfFile: path, encoding: .utf8)) ?? "" : ""
+                try (earlier + trace).write(toFile: path, atomically: true, encoding: .utf8)
+            }
             try testLog.write(to: log, atomically: true, encoding: .utf8)
             if let suites {
                 try FileManager.default.createDirectory(at: resultBundle, withIntermediateDirectories: true)
@@ -72,12 +77,21 @@ import Testing
             return outcome
         }
 
-        func summary(of bundle: URL) -> TestSummary? { summary }
+        /// Called each time the summary of a run is read.
+        var duringSummary: () -> Void = {}
+        /// How many times the summary of a run was read.
+        var summariesRead = 0
+
+        func summary(of bundle: URL) -> TestSummary? {
+            summariesRead += 1
+            duringSummary()
+            return summary
+        }
     }
 
     /// A session over one file of four functions, with the files of `others` (by path) beside it, its work copy, logs
     /// and journal in place, and its selection. Those of `others` under `Sources/` are mutated too.
-    private func withSession(_ change: (inout RunConfiguration) -> Void = { _ in }, others: [String: String] = [:],
+    func withSession(_ change: (inout RunConfiguration) -> Void = { _ in }, others: [String: String] = [:],
                              progress: ProgressRecorder = .process, stop: RunStop = RunStop(),
                              beforeJournal: (RunSession) throws -> Void = { _ in },
                              _ body: (RunSession, SelectedMutants) throws -> Void) throws {
@@ -118,21 +132,21 @@ import Testing
         try body(session, selection)
     }
 
-    private func build(_ session: RunSession, _ selection: SelectedMutants, _ fake: Fake) throws -> BuiltMutants {
+    func build(_ session: RunSession, _ selection: SelectedMutants, _ fake: Fake) throws -> BuiltMutants {
         try session.buildMutants(selection.selected, sources: selection.sources, removedBesidePackage: [], runner: fake)
     }
 
     /// A compiler error at `line` and `column` of the work copy's `Calc.swift`, as a log line. In the embedded file,
     /// line 1 holds mutant 0, line 2 mutant 1, line 3 mutants 2 to 4 (3 with no infection check) and line 4 mutant 5
     /// (with none); column 1 is in no mutant's branch.
-    private func error(_ session: RunSession, line: Int, column: Int = 1, file: String = "Calc.swift") -> String {
+    func error(_ session: RunSession, line: Int, column: Int = 1, file: String = "Calc.swift") -> String {
         session.sourceDirectory.standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent(file).path
             + ":\(line):\(column): error: cannot convert value of type 'Int' to expected argument type 'Bool'\n"
     }
 
     /// The position of the start of mutant `id`'s branch, or of the copy that its infection check holds, in the
     /// embedded `Calc.swift`.
-    private func position(of id: Int, copy: Bool = false, in session: RunSession) throws -> (line: Int, column: Int) {
+    func position(of id: Int, copy: Bool = false, in session: RunSession) throws -> (line: Int, column: Int) {
         let map = try #require(session.branchMaps["Calc.swift"])
         let start = try #require(copy ? session.copyMaps["Calc.swift"]?[id]?.start : map.branches[id]?.start)
         let before = Array(map.text.utf8.prefix(start))
@@ -141,7 +155,7 @@ import Testing
     }
 
     /// The stage and message of the `RunError` that `body` throws.
-    private func refusal(_ body: () throws -> Void) -> (stage: String, message: String)? {
+    func refusal(_ body: () throws -> Void) -> (stage: String, message: String)? {
         do {
             try body()
             return nil
@@ -153,7 +167,7 @@ import Testing
     }
 
     /// Whether `body` throws `RunError.interrupted`.
-    private func interrupts(_ body: () throws -> Void) -> Bool {
+    func interrupts(_ body: () throws -> Void) -> Bool {
         do {
             try body()
             return false
@@ -532,6 +546,8 @@ import Testing
             #expect(built.warnings.first?.message.hasPrefix("3 mutants on 1 line with build errors in none of their mutated branches were removed without being examined: ") == true,
                     "\(built.warnings.first?.message ?? "")")
             #expect(recording.printed.lines.contains("warning: " + (built.warnings.first?.message ?? "")))
+            // The progress output names the line as it goes
+            #expect(recording.printed.lines.contains { $0.hasPrefix("excluded 3 mutants of Calc.swift:3 without examining them: ") }, "\(recording.printed.lines)")
             #expect(fake.builds.count == 2)
         }
     }
@@ -844,6 +860,17 @@ import Testing
             #expect(chosen.warnings.map(\.kind) == ["testSelectionFallback"])
             #expect(chosen.warnings.first?.message == "--select-tests auto found no test file named after Sources/Other.swift; ran all tests for every mutant instead of the tests found for the other files")
         }
+        // Five such files are all named, without a count; the progress output says it too
+        var five = testFiles
+        for n in 1...5 { five["Sources/Other\(n).swift"] = "func one\(n)(_ a: Int, _ b: Int) -> Bool { a == b }\n" }
+        let fallback = try Recording()
+        try withSession({ $0.selectTestsAutomatically = true }, others: five, progress: fallback.recorder) { session, selection in
+            let chosen = try session.chooseTests(active: selection.selected, xctestrun: try xctestrun(session))
+            let names = (1...5).map { "Sources/Other\($0).swift" }.joined(separator: ", ")
+            let message = "--select-tests auto found no test file named after \(names); ran all tests for every mutant instead of the tests found for the other files"
+            #expect(chosen.warnings.first?.message == message, "\(chosen.warnings.first?.message ?? "")")
+            #expect(fallback.printed.lines.contains(message), "\(fallback.printed.lines)")
+        }
         // No test file at all, with --only-testing
         let alone = try Recording()
         try withSession({ $0.selectTestsAutomatically = true; $0.xcode.onlyTesting = ["UnitTests"] }, progress: alone.recorder) { session, selection in
@@ -882,7 +909,7 @@ import Testing
 
     // MARK: - The baseline
 
-    private func baseline(_ session: RunSession, _ selection: SelectedMutants, _ fake: Fake, mode: String? = "all") throws -> BaselineResult {
+    func baseline(_ session: RunSession, _ selection: SelectedMutants, _ fake: Fake, mode: String? = "all") throws -> BaselineResult {
         try session.runBaseline(Xcode(options: session.config.xcode, derivedData: session.derivedData), xctestrun: fake.xctestrunFiles.chosen!,
                                 active: selection.selected, sampling: nil, shard: nil, testSelectionMode: mode, runner: fake)
     }

@@ -75,6 +75,13 @@ struct ControlRunTests {
             /// The first run of the mutant fails (a test that does not always pass, on a loaded destination); every
             /// later run passes.
             case failsTheFirstTimeOnly
+            /// The first run of the mutant ends without a test result (RunnerError); every later run fails.
+            case runnerErrorThenFails
+            /// The first run is stopped because one test did not end in the time allowed for a single test (a busy
+            /// machine); every later run passes.
+            case oneTestStopsOnce
+            /// Every run is stopped because one test does not end (the mutant makes it hang).
+            case oneTestNeverEnds
         }
         /// How often each mutant was run.
         var runs: [Int: Int] = [:]
@@ -85,6 +92,9 @@ struct ControlRunTests {
         var suites: [Int: String] = [:]
         /// Mutants that the tests of both suites reach: narrowing to them is the whole selection.
         var everySuite: Set<Int> = []
+        /// Mutants of `suites` that one test only reached (A/one()): code that may run once per process, so the mutant
+        /// is not narrowed and runs against every test, though its reach is known.
+        var reachedByOneTest: Set<Int> = []
         /// Where `passesAndLeavesAFile` and `leavesInTheWorkCopy` write.
         var leftoversRoot: URL?
         /// What each run of a mutant leaves in `leftoversRoot`, whatever its behaviour: a file, or (not removable) a
@@ -98,6 +108,9 @@ struct ControlRunTests {
         /// What a run leaves for B is removed only by a run in which suite A runs too (A cleans up, B does not).
         var onlyARemovesTheLeftover = false
         var recheck = false
+        /// A run of every test that fails reports that it stopped at its first failing test (as the runs of the shared
+        /// process's driver and of the tool's own launches do).
+        var stopsAtFirstFailure = false
         /// A run is narrowed as the executor selected it, instead of by how often the mutant was run (the second run
         /// taken for the recheck or the full confirmation).
         var followsSelection = false
@@ -110,6 +123,8 @@ struct ControlRunTests {
         var bAloneFailures = 0
         /// The runs without mutants that fail name no test that failed (a process that ended without a result).
         var controlFailuresNameNoTest = false
+        /// The runs without mutants with these numbers (from 1) fail naming no test, whatever `controlFailuresNameNoTest` says.
+        var controlsWithoutAResult: Set<Int> = []
         /// No run without mutants passes (the destination stopped working).
         var controlsStopPassing = false
         /// On this worker, only the first run without mutants (the one before it is used) passes.
@@ -144,6 +159,8 @@ struct ControlRunTests {
         var log: [String] = []
         /// The run is stopped (as by Ctrl-C) once a run with a mutant logged as this has ended.
         var interruptAfter: String?
+        /// The run is stopped (as by Ctrl-C) during the run without mutants with this number in the log (from 1).
+        var interruptDuringControl: Int?
         let stop = RunStop()
         var journal: URL?
         var flakedOnce: Set<Int> = []
@@ -156,7 +173,7 @@ struct ControlRunTests {
             for (id, suite) in suites {
                 reach.reached.insert(id)
                 reach.suites[id] = [suite]
-                reach.tests[id] = ["\(suite)/one()", "\(suite)/two()"]
+                reach.tests[id] = reachedByOneTest.contains(id) ? ["\(suite)/one()"] : ["\(suite)/one()", "\(suite)/two()"]
             }
             for id in everySuite {
                 reach.reached.insert(id)
@@ -256,6 +273,13 @@ struct ControlRunTests {
                     stopped.stoppedBeforeTests = true
                     return (stopped, "log")
                 }
+            case .oneTestStopsOnce, .oneTestNeverEnds:
+                if behaviours[mutant.id] == .oneTestNeverEnds || runs[mutant.id] == 1 {
+                    var stopped = MutantObservation(key: mutant.key, id: mutant.id, attempt: attempt, exitStatus: -1, timedOut: true, summary: nil, activated: true,
+                                                    runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60)
+                    stopped.stoppedInTest = true
+                    return (stopped, "log")
+                }
             case .crashesWhileBRuns:
                 var summary = TestSummary(result: "Failed", totalTestCount: 2, passedTests: 1, failedTests: 1, skippedTests: 0, expectedFailures: 0,
                                           failures: [.init(test: "\(suite ?? "A")/one()", message: "Crash: the test host crashed")])
@@ -272,13 +296,21 @@ struct ControlRunTests {
                                           runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60), "log")
             case .failsTheFirstTimeOnly:
                 if runs[mutant.id] == 1 { failed = "\(suite ?? "A")/one()" }
+            case .runnerErrorThenFails:
+                if runs[mutant.id] == 1 {
+                    return (MutantObservation(key: mutant.key, id: mutant.id, attempt: attempt, exitStatus: 1, timedOut: false, summary: nil, activated: true,
+                                              runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60), "log")
+                }
+                failed = "\(suite ?? "A")/one()"
             case .passesAndLeavesAFile:
                 if let leftoversRoot { FileManager.default.createFile(atPath: leftoversRoot.appendingPathComponent("m\(mutant.id).out").path, contents: Data()) }
             case .hangs:
                 return (MutantObservation(key: mutant.key, id: mutant.id, attempt: attempt, exitStatus: -1, timedOut: true, summary: nil, activated: true,
                                           runnerErrorPattern: nil, durationSeconds: 0.1, timeoutSeconds: 60), "log")
             }
-            return (observation(mutant, attempt: attempt, failed: failed, tests: suite == nil ? 4 : 2), "log")
+            var observed = observation(mutant, attempt: attempt, failed: failed, tests: suite == nil ? 4 : 2)
+            if stopsAtFirstFailure, suite == nil, failed != nil { observed.stoppedAtFirstFailure = true }
+            return (observed, "log")
         }
 
         func control(worker: Int, only: [String]?) -> (passed: Bool, failed: [String], log: String, seconds: Double) {
@@ -291,11 +323,13 @@ struct ControlRunTests {
             if workerControls[worker] == 1, worker > 0 { return (true, [], "log", 0.1) }
             log.append("c" + (only.map { ":" + $0.joined(separator: "+") } ?? ""))
             controlCount += 1
+            if controlCount == interruptDuringControl { _ = stop.interrupt() }
             if controlsStopPassing { return (false, ["A/one()"], "log", 0.1) }
             if failNextControl || controlsThatFail.contains(controlCount) {
                 failNextControl = false
                 return (false, controlFailuresNameNoTest ? [] : ["A/one()"], "log", 0.1)
             }
+            if controlsWithoutAResult.contains(controlCount) { return (false, [], "log", 0.1) }
             let failedTest = controlFailuresNameNoTest ? [] : ["B/two()"]
             if bNeedsA, let only, only.contains("T/B"), !only.contains("T/A") {
                 bAloneFailures += 1
@@ -506,6 +540,52 @@ struct ControlRunTests {
         }
     }
 
+    /// --confirm-kills restore, after a put-back that found only a calendar of holidays that the system added, before a
+    /// mutant whose run is narrowed to suite B (mutant 2: mutant 0 was killed by suite B, which then passed by itself
+    /// without mutants, and mutant 1, reached by no suite, was killed by every test; the put-back before mutant 1 found
+    /// nothing). The first run without mutants runs every test. When it ends without a
+    /// result, the calendar is neither refused nor taken (that run says nothing, and a later attempt starts from what
+    /// the run before it left), and the next attempt still runs every test, also when that one fails a test. When tests
+    /// fail in the first run, the calendar is refused, and the next attempt runs only what is due, as with auto.
+    @Test func aRunWithoutAResultAfterACalendarOfHolidaysNeitherTakesNorRefusesIt() throws {
+        func project(_ configure: (Project) -> Void) -> Project {
+            let project = Project()
+            project.readsLikeXcodebuild = true
+            project.suites = [0: "B", 2: "B"]
+            project.behaviours = [0: .fails, 1: .fails, 2: .passes]
+            configure(project)
+            return project
+        }
+        try withTemporaryDirectory { directory in
+            // Without a result, then a pass
+            let noResult = project { $0.controlsWithoutAResult = [2] }
+            let pending = FakeRestore([nil, SimulatorRestore.calendarAddedReason])
+            let first = try run(noResult, mutants: 3, restore: pending, in: directory)
+            #expect(noResult.log == ["m0", "c:T/B", "m1", "c", "c", "m2"], "\(noResult.log)")
+            #expect(pending.calls == ["putBack", "putBack"])
+            #expect(!first.warnings.contains { $0.kind == "restoreCalendarNotPassed" })
+
+            // Without a result, then a failed test: not the run right after the put-back, so the calendar is not refused
+            let thenFails = project {
+                $0.controlsWithoutAResult = [2]
+                $0.controlsThatFail = [3]
+            }
+            let stillPending = FakeRestore([nil, SimulatorRestore.calendarAddedReason])
+            let second = try run(thenFails, mutants: 3, restore: stillPending, in: directory)
+            #expect(thenFails.log.prefix(5) == ["m0", "c:T/B", "m1", "c", "c"], "\(thenFails.log)")
+            #expect(stillPending.calls == ["putBack", "putBack"])
+            #expect(!second.warnings.contains { $0.kind == "restoreCalendarNotPassed" })
+
+            // A failed test in the run right after the put-back: refused, and then only what is due (with the suite of
+            // the test that failed)
+            let failing = project { $0.controlsThatFail = [2] }
+            let refused = FakeRestore([nil, SimulatorRestore.calendarAddedReason])
+            _ = try run(failing, mutants: 3, restore: refused, in: directory)
+            #expect(refused.calls == ["putBack", "putBack", "refuse"])
+            #expect(failing.log == ["m0", "c:T/B", "m1", "c", "c:T/A+T/B", "m2"], "\(failing.log)")
+        }
+    }
+
     /// The recheck of survivors (the default with --select-tests reach): a mutant that passes the suite that reaches it is run against every test before it is
     /// reported. Mutant 0 is detected only by a test of another suite (through state that its own suite's test leaves
     /// in the process); mutant 1 survives every test; mutant 2 is killed by its own suite and needs no second run.
@@ -544,6 +624,56 @@ struct ControlRunTests {
         }
     }
 
+    /// A mutant that is run against every test without being a recheck (one test reached it: code that may run once
+    /// per process, `unnarrowed`) and that fails only in a suite that does not reach it is repeated after a passing run
+    /// without mutants, as a recheck is (#559). A test that does not always pass fails once: the mutant is Survived. A
+    /// test outside the reach that detects the mutant (through state kept in the process) fails again: Killed.
+    @Test func aRunOfEveryTestThatFailsOnlyOutsideTheReachIsRepeated() throws {
+        try withTemporaryDirectory { directory in
+            func project() -> Project {
+                let project = Project()
+                project.followsSelection = true
+                project.suites = [0: "A", 1: "A"]
+                project.reachedByOneTest = [0, 1]
+                project.behaviours = [0: .failsOnceWhenEveryTestRuns, 1: .failsOnlyWhenEveryTestRuns]
+                return project
+            }
+            let flaky = project()
+            let executor = try run(flaky, mutants: 2, in: directory)
+            #expect((0..<2).map { executor.results[$0]?.status } == [.survived, .killed])
+            #expect(flaky.log == ["m0:all", "c", "m0:all", "m1:all", "c", "m1:all"], "\(flaky.log)")
+            #expect(executor.unnarrowedCount == 2 && executor.recheckedSurvivors == 0)
+            #expect(executor.confirmationRuns == 2 && executor.unconfirmedKills == 1)
+            // Not counted as a recheck, and its texts do not say that it passed tests that reach it
+            #expect(executor.recheckFailuresNotRepeated == 0)
+            let detail = executor.results[0]?.detail ?? ""
+            #expect(detail.hasPrefix("against the whole selection, only tests of suites that do not reach it failed (B/one()"), "\(detail)")
+            // No run of its own came before: the mutant did not cause the failure
+            #expect(detail.hasSuffix("passed: the failure was not the mutant's doing"), "\(detail)")
+            let warning = executor.warnings.first { $0.kind == "unconfirmedKill" }
+            #expect(warning?.key == ConfigJournalAndReportTests.mutant(0).key)
+            #expect(warning?.message.contains("was run against the whole selection, and only tests of suites that do not reach it failed (B/one())") == true,
+                    "\(warning?.message ?? "")")
+            #expect(executor.results[0]?.attempts == 2)
+            #expect(executor.results[1]?.detail?.contains("confirmed: failed again right after the tests had passed without mutants") == true)
+
+            // Right after another mutant's passing run, not after one without mutants: that mutant may have left
+            // something behind, but the mutant itself made no run before, and the failure is still not its doing
+            let afterOther = project()
+            afterOther.behaviours = [0: .passes, 1: .failsOnceWhenEveryTestRuns]
+            let other = try run(afterOther, mutants: 2, in: directory)
+            #expect((0..<2).map { other.results[$0]?.status } == [.survived, .survived])
+            #expect(afterOther.log == ["m0:all", "m1:all", "c", "m1:all"], "\(afterOther.log)")
+            #expect(other.results[1]?.detail?.hasSuffix("passed: the failure was not the mutant's doing") == true, "\(other.results[1]?.detail ?? "")")
+
+            // --confirm-kills none: the failure counts as it is
+            let plain = project()
+            let unconfirmed = try run(plain, mutants: 2, confirmation: .none, in: directory)
+            #expect((0..<2).map { unconfirmed.results[$0]?.status } == [.killed, .killed])
+            #expect(unconfirmed.confirmationRuns == 0)
+        }
+    }
+
     /// A test of a suite that does not reach the mutant, and that does not always pass, fails in the recheck of a survivor. The run is
     /// repeated after a passing run without mutants; it passes, and the mutant is Survived. A test of the reach that
     /// fails in the recheck is a detection when it fails again after a passing run without mutants (the recheck of
@@ -565,11 +695,28 @@ struct ControlRunTests {
             #expect(executor.recheckFailuresNotRepeated == 1)
             #expect(executor.confirmationRuns == 2)
             #expect(executor.unconfirmedKills == 1)
-            #expect(executor.results[0]?.detail?.contains("only tests of suites that do not reach it failed (B/one()") == true)
+            #expect(executor.results[0]?.detail?.hasPrefix("passed the tests that reach it; against the whole selection, only tests of suites that do not reach it failed (B/one()") == true,
+                    "\(executor.results[0]?.detail ?? "")")
+            #expect(executor.warnings.first { $0.kind == "unconfirmedKill" }?.message.contains("passed the tests that reach it, and in its run against the whole selection only tests") == true)
             #expect(executor.results[0]?.attempts == 2)
             #expect(executor.results[0]?.selectedTests == nil)
             #expect(executor.warnings.filter { $0.kind == "unconfirmedKill" }.map(\.key) == [ConfigJournalAndReportTests.mutant(0).key])
             #expect(executor.results[0]?.detail?.contains("and the run right after the tests had passed without mutants passed") == true)
+            // No passing run without mutants came right before the recheck (mutant 1's narrowed run did): what an
+            // earlier run left is a cause too, and the detail names both
+            #expect(executor.results[0]?.detail?.hasSuffix("the failure came from a test that does not always pass, or from state that an earlier run left behind") == true,
+                    "\(executor.results[0]?.detail ?? "")")
+
+            // A recheck right after a passing run without mutants (mutant 1 failed its suite, so every test is run
+            // without mutants first): nothing an earlier run left can explain the failure, and the detail says so
+            let afterControl = Project()
+            afterControl.recheck = true
+            afterControl.suites = [0: "A", 1: "A"]
+            afterControl.behaviours = [0: .failsOnceWhenEveryTestRuns, 1: .fails]
+            let rechecked = try run(afterControl, mutants: 2, in: directory)
+            #expect((0..<2).map { rechecked.results[$0]?.status } == [.survived, .killed])
+            #expect(afterControl.log == ["m0", "m1", "c:T/A", "c", "m0:all", "c", "m0:all"], "\(afterControl.log)")
+            #expect(rechecked.results[0]?.detail?.hasSuffix("passed: the failure was not the mutant's doing") == true, "\(rechecked.results[0]?.detail ?? "")")
 
             // --confirm-kills restore: the texts say that the destination may have been put back instead. (The snapshot
             // of a simulator that does not exist cannot be put back: the tests are run without mutants as with auto.)
@@ -632,6 +779,17 @@ struct ControlRunTests {
         #expect(!selector.failedOnlyOutsideReach(of: 5, failed: ["ObservableThrottleTest/test_ThrottleTimeSpan()"]))
         // A failure that is not named Suite/test is not known to be outside
         #expect(!selector.failedOnlyOutsideReach(of: 0, failed: ["ObservableThrottleTest"]))
+        // A switch also evaluated outside every test (at launch): what it set is there for every suite, none is outside (#559)
+        var atLaunch = reach
+        atLaunch.outside = [0]
+        let launched = ReachSelector(reach: atLaunch, suites: selector.suites, totalTestCount: 5)
+        #expect(!launched.failedOnlyOutsideReach(of: 0, failed: ["ObservableThrottleTest/test_ThrottleTimeSpan()"]))
+        #expect(launched.failedOnlyOutsideReach(of: 1, failed: ["ObservableThrottleTest/test_ThrottleTimeSpan()"]))
+        // A reach that cannot narrow (tests overlapped in the trace): which suite ran a switch is not known
+        var overlapped = reach
+        overlapped.reliable = false
+        let unknown = ReachSelector(reach: overlapped, suites: selector.suites, totalTestCount: 5)
+        #expect(!unknown.failedOnlyOutsideReach(of: 1, failed: ["ObservableThrottleTest/test_ThrottleTimeSpan()"]))
     }
 
     /// A suite that passes in a run of all tests and fails when it is run by itself (it needs what
@@ -650,9 +808,10 @@ struct ControlRunTests {
             #expect((0..<3).map { executor.results[$0]?.status } == [.survived, .killed, .killed])
             // m0 narrowed to B fails; B by itself without mutants fails, twice; every test passes; B by itself fails
             // again: B needs the others. m0 and m1 are then run against every test (after a run of every test
-            // without mutants, since the last run did not pass). m1 fails; before m2, its suite A is run without
-            // mutants and passes by itself, so m2's failure needs no further check
-            #expect(project.log == ["m0", "c:T/B", "c:T/B", "c", "c:T/B", "c", "m0:all", "m1:all", "c:T/A", "m2"])
+            // without mutants, since the last run did not pass). m1 fails, in A/one(), a suite that does not reach
+            // it: that run is repeated after a passing run of every test without mutants, and fails again (#559).
+            // Before m2, its suite A is run without mutants and passes by itself, so m2's failure needs no further check
+            #expect(project.log == ["m0", "c:T/B", "c:T/B", "c", "c:T/B", "c", "m0:all", "m1:all", "c", "m1:all", "c:T/A", "m2"])
             #expect(executor.warnings.map(\.kind) == ["dependentTests"])
             #expect(executor.warnings.first?.message.contains("T/B") == true)
             #expect(executor.results[0]?.selectedTests == nil)
@@ -785,6 +944,141 @@ struct ControlRunTests {
         }
     }
 
+    /// The runs of a mutant in the fake runner's log (each takes 0.1 s).
+    private func mutantRuns(_ project: Project) -> Int { project.log.filter { $0.hasPrefix("m") }.count }
+
+    /// The counters of runs (#472) against the fake runner's log, without shared processes: every run of a mutant adds
+    /// its time to `mutantSeconds`, whatever came next (a result, a recheck, a deferral to the serial runs), and each
+    /// run alone is in one part of the breakdown.
+    private func expectRunCountersMatchTheLog(_ executor: MutantExecutor, _ project: Project, _ label: String) {
+        #expect(abs(executor.mutantSeconds - 0.1 * Double(mutantRuns(project))) < 1e-9, "\(label): \(executor.mutantSeconds) s, \(project.log)")
+        let b = executor.breakdown
+        #expect(b.ownTestsMutants + b.wholeSelectionMutants + b.recheckMutants == executor.aloneCount, "\(label)")
+        #expect(abs(b.ownTestsSeconds + b.wholeSelectionSeconds + b.recheckSeconds - executor.mutantSeconds) < 1e-9, "\(label)")
+        #expect(executor.sharedKilled == 0 && executor.sharedSurvived == 0 && executor.confirmedDirectly == 0, "\(label)")
+    }
+
+    /// A narrowed survivor that is rechecked is two runs alone, one against its own tests and one against all, and one
+    /// settled mutant, with one worker and with two (#472).
+    @Test func aRecheckedSurvivorIsTwoRunsAndOneResult() throws {
+        for workers in [1, 2] {
+            try withTemporaryDirectory { directory in
+                let project = Project()
+                project.recheck = true
+                project.suites = [0: "A"]
+                project.behaviours = [0: .passes]
+                let executor = try run(project, mutants: 1, workers: workers, in: directory)
+                #expect(project.log == ["m0", "m0:all"], "workers=\(workers)")
+                #expect(executor.results[0]?.status == .survived)
+                #expect(executor.executedCount == 1)
+                #expect(executor.aloneCount == 2)
+                #expect(executor.breakdown.ownTestsMutants == 1 && executor.breakdown.recheckMutants == 1 && executor.breakdown.wholeSelectionMutants == 0)
+                expectRunCountersMatchTheLog(executor, project, "workers=\(workers)")
+            }
+        }
+    }
+
+    /// A detection by every test that stopped at its first failing test is counted in `wholeSelectionStopped` when its
+    /// result is settled; a recheck or a confirmation against every test that stops there keeps the flag on its result
+    /// but is not counted, and neither is a survivor (#472).
+    @Test func aStoppedRunOfEveryTestIsCountedWhenItsResultIsSettled() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.recheck = true
+            project.stopsAtFirstFailure = true
+            project.suites = [1: "A"]
+            project.behaviours = [0: .fails, 1: .failsOnlyWhenEveryTestRuns, 2: .passes]
+            let executor = try run(project, mutants: 3, in: directory)
+            #expect(executor.results[0]?.status == .killed && executor.results[0]?.stoppedAtFirstFailure == true, "\(project.log)")
+            #expect(executor.results[1]?.status == .killed && executor.results[1]?.stoppedAtFirstFailure == true, "\(project.log)")
+            #expect(executor.results[2]?.status == .survived && executor.results[2]?.stoppedAtFirstFailure == nil, "\(project.log)")
+            #expect(executor.breakdown.wholeSelectionStopped == 1, "\(project.log)")
+            expectRunCountersMatchTheLog(executor, project, "\(project.log)")
+        }
+        // Nor is the run against every test that confirms a narrowed detection (`--confirm-kills full`)
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.fullConfirmation = true
+            project.followsSelection = true
+            project.stopsAtFirstFailure = true
+            project.suites = [0: "A"]
+            project.behaviours = [0: .fails]
+            let executor = try run(project, mutants: 1, confirmation: .full, in: directory)
+            #expect(project.log.filter { $0.hasPrefix("m") } == ["m0", "m0:all"], "\(project.log)")
+            #expect(executor.results[0]?.status == .killed && executor.results[0]?.stoppedAtFirstFailure == true, "\(project.log)")
+            #expect(executor.breakdown.wholeSelectionStopped == 0, "\(project.log)")
+        }
+    }
+
+    /// A narrowed detection that the whole selection reports as Survived (`--confirm-kills full`): two runs alone (the
+    /// detection, then the run against all), one settled mutant, with one worker and with two (#472).
+    @Test func aDetectionThatTheWholeSelectionDoesNotConfirmCountsEveryRun() throws {
+        for workers in [1, 2] {
+            try withTemporaryDirectory { directory in
+                let project = Project()
+                project.fullConfirmation = true
+                project.followsSelection = true
+                project.suites = [0: "A"]
+                project.behaviours = [0: .failsOnlyWhenNarrowed]
+                let executor = try run(project, mutants: 1, confirmation: .full, workers: workers, in: directory)
+                let label = "workers=\(workers): \(project.log)"
+                #expect(executor.results[0]?.status == .survived, "\(label)")
+                #expect(executor.detectionsNotConfirmedByAll == 1, "\(label)")
+                #expect(executor.executedCount == 1)
+                #expect(executor.aloneCount == mutantRuns(project), "\(label)")
+                #expect(executor.breakdown.recheckMutants == 1, "\(label)")
+                #expect(executor.aloneCount == 2 && executor.breakdown.ownTestsMutants == 1, "\(label)")
+                expectRunCountersMatchTheLog(executor, project, label)
+            }
+        }
+    }
+
+    /// A detection made while two workers ran side by side is deferred to the serial runs at the end (`--confirm-kills
+    /// all`). That run is counted as a run alone, with its time, on top of the runs that one worker makes (#472).
+    @Test func aRunDeferredToTheSerialRunsIsCounted() throws {
+        try withTemporaryDirectory { directory in
+            func project() -> Project {
+                let project = Project()
+                project.suites = [0: "A", 1: "B", 2: "A", 3: "B"]
+                project.behaviours = [0: .fails, 1: .fails, 2: .fails, 3: .fails]
+                return project
+            }
+            let oneProject = project()
+            let one = try run(oneProject, mutants: 4, confirmation: .all, in: directory)
+            let twoProject = project()
+            let two = try run(twoProject, mutants: 4, confirmation: .all, workers: 2, in: directory)
+            let label = "\(oneProject.log) / \(twoProject.log)"
+            #expect(two.serialConfirmations > 0, "\(label)")
+            #expect(two.executedCount == one.executedCount && two.executedCount == 4)
+            #expect(two.aloneCount == one.aloneCount + two.serialConfirmations, "\(label)")
+            #expect(abs(two.mutantSeconds - one.mutantSeconds - 0.1 * Double(two.serialConfirmations)) < 1e-9, "\(label)")
+            expectRunCountersMatchTheLog(one, oneProject, "one worker")
+            expectRunCountersMatchTheLog(two, twoProject, "two workers")
+        }
+    }
+
+    /// One worker and two give the same settled counters. The run counters of each match its own runs: two workers make
+    /// more of them (a run side by side that is deferred to the serial runs is a run), never fewer (#472).
+    @Test func twoWorkersCountTheRunsTheyMakeAndTheResultsOfOne() throws {
+        let count = Self.schedulingBehaviours.count * 2
+        for confirmation in KillConfirmation.allCases where confirmation != .restore {
+            for recheck in [false, true] {
+                try withTemporaryDirectory { directory in
+                    let oneProject = schedulingProject(recheck: recheck, confirmation: confirmation)
+                    let one = try run(oneProject, mutants: count, confirmation: confirmation, in: directory)
+                    let twoProject = schedulingProject(recheck: recheck, confirmation: confirmation)
+                    let two = try run(twoProject, mutants: count, confirmation: confirmation, workers: 2, in: directory)
+                    let label = "\(confirmation.rawValue) recheck=\(recheck)"
+                    expectRunCountersMatchTheLog(one, oneProject, label + ", one worker")
+                    expectRunCountersMatchTheLog(two, twoProject, label + ", two workers")
+                    #expect(two.executedCount == one.executedCount, "\(label)")
+                    #expect(two.breakdown.wholeSelectionStopped == one.breakdown.wholeSelectionStopped, "\(label)")
+                    #expect(two.aloneCount >= one.aloneCount && two.mutantSeconds >= one.mutantSeconds - 1e-9, "\(label)")
+                }
+            }
+        }
+    }
+
     /// A worker whose destination stops working is dropped; what it held or would have run goes to the worker that is
     /// left, and every mutant still gets the verdict that one worker gives. (Without the recheck of survivors: `Project`
     /// takes the second run of a mutant for the recheck, and a run made again elsewhere would be one.)
@@ -900,6 +1194,23 @@ struct ControlRunTests {
             #expect(executor.pending.isEmpty)
             #expect(executor.recheckedSurvivors == 4)
             #expect(executor.serialConfirmations == 4)
+        }
+    }
+
+    /// A mutant whose run side by side ends without a result and is detected when run once more is deferred to the
+    /// serial runs (`--confirm-kills all`), like a detection at the first try: the RunnerError of the first try is not
+    /// settled as its result.
+    @Test func aDetectionAtTheSecondTryIsDeferredToTheSerialRuns() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.behaviours = [0: .runnerErrorThenFails]
+            let executor = try run(project, mutants: 1, confirmation: .all, workers: 2, in: directory)
+            #expect(executor.results[0]?.status == .killed, "\(executor.results[0]?.detail ?? "") \(project.log)")
+            #expect(executor.serialConfirmations == 1, "\(project.log)")
+            // Settled once, by the serial run
+            #expect(executor.executedCount == 1, "\(project.log)")
+            #expect(project.log.filter { $0 == "m0" }.count == 3, "\(project.log)")
+            #expect(executor.pending.isEmpty)
         }
     }
 
@@ -1580,6 +1891,36 @@ struct ControlRunTests {
             #expect(executor.results[0]?.attempts == 2)
             // The time of a mutant that was stopped twice is that of both runs (the first was left out)
             #expect(abs((executor.results[1]?.durationSeconds ?? 0) - 0.2) < 0.001)
+        }
+    }
+
+    /// A run that is stopped because one test did not end in the time allowed for a single test is repeated once, as
+    /// one stopped before its first test: a test that was slow once on a busy machine is not a Timeout (a detection);
+    /// a test that the mutant hangs is, the second time.
+    @Test func aRunStoppedInATestIsRepeatedOnce() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.behaviours = [0: .oneTestStopsOnce, 1: .oneTestNeverEnds]
+            let executor = try run(project, mutants: 2, in: directory)
+            #expect((0..<2).map { executor.results[$0]?.status } == [.survived, .timeout])
+            #expect(project.log == ["m0", "c", "m0", "m1", "c", "m1"])
+            #expect(executor.results[0]?.attempts == 2)
+        }
+    }
+
+    /// The run is stopped (an interrupt) while the mutant's suite runs by itself without mutants, after it failed with
+    /// the mutant: whether the suite passes by itself is not known, so the failure is not a result, and the mutant is
+    /// left as not run.
+    @Test func aRunStoppedWhileTheSuitesRunByThemselvesLeavesTheMutantNotRun() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.suites = [0: "A", 1: "A"]
+            project.behaviours = [0: .fails, 1: .fails]
+            project.interruptDuringControl = 1
+            let executor = try run(project, mutants: 2, in: directory)
+            #expect((0..<2).map { executor.results[$0]?.status } == [nil, nil])
+            #expect(executor.pending.contains(ConfigJournalAndReportTests.mutant(0).key))
+            #expect(project.log == ["m0", "c:T/A"])
         }
     }
 
