@@ -288,7 +288,7 @@ final class MutantExecutor: @unchecked Sendable {
     private var recentOutcomes: [Bool] = []
     private var pauseNoted = false
     /// The tool stopped starting hosts itself because a shared process that it started could not be used.
-    private var directGivenUpBySession = false
+    private(set) var directGivenUpBySession = false
     /// Per worker: which tests have passed without mutants on its destination since the last run that did not pass.
     /// (The first destination starts right after the baseline.)
     private var ledgers: [Int: ControlLedger] = [0: ControlLedger()]
@@ -475,7 +475,7 @@ final class MutantExecutor: @unchecked Sendable {
 
     /// Call with the lock held. A run gave the mutant `status`, with the tests `selected` (nil: the whole selection).
     /// `provisional`: workers ran side by side; `note` goes with a deferred mutant to its run alone at the end.
-    private func conclude(_ mutant: Mutant, status: MutantStatus, selected: [String]?, provisional: Bool, note: String?) -> Next {
+    func conclude(_ mutant: Mutant, status: MutantStatus, selected: [String]?, provisional: Bool, note: String?) -> Next {
         if deferIfProvisional(mutant, status: status, provisional: provisional, note: note) { return .deferred }
         if status == .survived { return queueRecheck(mutant, selected: selected) ? .queued : .settle }
         if status.isDetected { return queueFullConfirmation(mutant, selected: selected) ? .queued : .settle }
@@ -573,32 +573,32 @@ final class MutantExecutor: @unchecked Sendable {
         return SharedProcess.Entry(id: mutant.id, only: part.only, tests: part.tests)
     }
 
-    /// For the heartbeat of the mutant phase: how many mutants have a result, what a shared process that is in
-    /// its runs without mutants at the start has got to, and what still runs once every mutant has a result (a shared
-    /// process that has not ended yet, the runs alone of the mutants seen while workers ran side by side, a run
-    /// without mutants).
+    /// For the heartbeat of the mutant phase: how many mutants have a result, how far each shared process has got
+    /// (`sharedProcessHint`), and what still runs once every mutant has a result (a shared process that has not
+    /// ended yet, the runs alone of the mutants seen while workers ran side by side, a run without mutants).
     func progressHint() -> String? {
         // What the lock guards is copied under it; the files are read outside it (a log of a run of many tests can be
         // tens of megabytes, and the workers wait for the lock)
-        let (counted, total, sessions, again, controls) = locked { () -> (Int, Int, [(URL, Date)], (done: Int, of: Int)?, [(worker: Int, log: URL?)]) in
+        let (counted, total, sessions, again, controls) = locked { () -> (Int, Int, [(directory: URL, start: Date, mutants: Int)], (done: Int, of: Int)?, [(worker: Int, log: URL?)]) in
             var again: (done: Int, of: Int)?
             if !parallelPhase, !schedule.provisional.isEmpty {
                 let ids = Set(schedule.provisional.map(\.mutant.id))
                 let left = ids.filter { results[$0] == nil }.count
                 if left > 0 { again = (ids.count - left, ids.count) }
             }
-            return (executedCount, self.total, liveSessionDirectories.values.sorted { $0.0.lastPathComponent < $1.0.lastPathComponent }, again, runningControlsNow())
+            return (executedCount, self.total, liveSessionDirectories.values.sorted { $0.directory.lastPathComponent < $1.directory.lastPathComponent }, again, runningControlsNow())
         }
         var hint = "\(counted) of \(total) mutants have a result"
         let allJudged = total > 0 && counted >= total
-        for (directory, start) in sessions {
-            let events = (try? String(contentsOf: directory.appendingPathComponent("events.log"), encoding: .utf8)) ?? ""
-            guard !events.contains("CLASSES"), !events.contains("READY"), !events.contains("DONE") else {
-                if allJudged { hint += "; shared process \(directory.lastPathComponent) has not ended yet" }
-                continue
+        for session in sessions {
+            let eventsFile = session.directory.appendingPathComponent("events.log")
+            let events = (try? String(contentsOf: eventsFile, encoding: .utf8)) ?? ""
+            let lastEvent = (try? FileManager.default.attributesOfItem(atPath: eventsFile.path))?[.modificationDate] as? Date
+            let text = Self.sharedProcessHint(name: session.directory.lastPathComponent, events: events, mutants: session.mutants, started: session.start,
+                                              lastEvent: lastEvent, now: Date(), allJudged: allJudged) {
+                ((try? String(contentsOf: session.directory.appendingPathComponent("tests.log"), encoding: .utf8)) ?? "").split(separator: "\n").count
             }
-            let started = ((try? String(contentsOf: directory.appendingPathComponent("tests.log"), encoding: .utf8)) ?? "").split(separator: "\n").count
-            hint += "; shared process \(directory.lastPathComponent) is in its runs without mutants at the start (\(RunProgress.formatElapsed(Date().timeIntervalSince(start))), \(started) tests started)"
+            if let text { hint += "; " + text }
         }
         if let again {
             hint += "; running again alone the mutants that timed out or were detected while \(workers.count) workers ran side by side: \(again.done) of \(again.of) done"
@@ -606,7 +606,33 @@ final class MutantExecutor: @unchecked Sendable {
         if let control = Self.runningControlsText(controls, workers: workers.count) { hint += "; " + control }
         return hint
     }
-    private var liveSessionDirectories: [Int: (URL, Date)] = [:]
+    /// By worker: the directory of the shared process that is running there, when it started, and how many mutants it was given.
+    private var liveSessionDirectories: [Int: (directory: URL, start: Date, mutants: Int)] = [:]
+
+    /// What the heartbeat says about one shared process, from its `events.log`; nil when there is nothing to say.
+    ///
+    /// The tool takes in what a shared process has found when the process ends (with several units: once every unit
+    /// has run the mutant), so the count of mutants that have a result can stay at 0 for hours while the process
+    /// works through its mutants (#582). This says how many of them the driver is done with (`SETTLED`, or handed
+    /// back with `SKIP`), which mutant it is on, and how long ago it last wrote an event. It is only a sign of
+    /// progress: the verdicts are still decided from the results when the tool collects them.
+    /// - Parameter testsStarted: how many tests have started in the runs without mutants at the start (`tests.log`);
+    ///   read only while the process is in those runs.
+    static func sharedProcessHint(name: String, events text: String, mutants: Int, started: Date, lastEvent: Date?, now: Date,
+                                  allJudged: Bool, testsStarted: () -> Int) -> String? {
+        var events = SharedProcess.Events()
+        for line in text.split(separator: "\n") { events.consume(String(line)) }
+        if !events.classesWritten, !events.ready, !events.done {
+            return "shared process \(name) is in its runs without mutants at the start (\(RunProgress.formatElapsed(now.timeIntervalSince(started))), \(testsStarted()) tests started)"
+        }
+        if allJudged { return "shared process \(name) has not ended yet" }
+        guard !events.done, mutants > 0 else { return nil }
+        let through = events.settled.union(events.skipped.keys).count
+        var details: [String] = []
+        if let current = events.current { details.append("mutant \(current) running") }
+        if let lastEvent { details.append("last event \(RunProgress.formatElapsed(max(now.timeIntervalSince(lastEvent), 0))) ago") }
+        return "shared process \(name) is done with \(through) of its \(mutants) mutants" + (details.isEmpty ? "" : " (\(details.joined(separator: "; ")))")
+    }
 
     /// For the heartbeat of the final baseline: the run without mutants that follows the last mutant on a destination
     /// where a run did not pass (`settleDestinations`); nil when none is running.
@@ -648,7 +674,7 @@ final class MutantExecutor: @unchecked Sendable {
     /// another (`unitCounts`), only where every unit's count is known from a run without mutants and they add up to
     /// the baseline's; the suites run first, in the process of the one unit that holds them all (`firstSuitesUnit`).
     /// Neither with `--launch-directly` (`UnitFirstFailure`).
-    private func stopsAtFirstFailure(planned: (xcode: Xcode, evidence: BaselineEvidence, selected: [String]?), mutant: Mutant, provisional: Bool) -> Bool {
+    func stopsAtFirstFailure(planned: (xcode: Xcode, evidence: BaselineEvidence, selected: [String]?), mutant: Mutant, provisional: Bool) -> Bool {
         guard inputs.runner == nil, inputs.config.stopAtFirstFailure, let setup = inputs.shared else { return false }
         if setup.units.count == 1 {
             guard planned.selected == nil || planned.selected == firstSuites(of: mutant.id)?.suites,
@@ -905,6 +931,13 @@ final class MutantExecutor: @unchecked Sendable {
     /// tool, `--launch-directly` without sessions, where every run is alone).
     static func aloneSharedProcess(sharedProcesses: Bool, directOnly: Bool) -> Bool? {
         !sharedProcesses || directOnly ? nil : false
+    }
+
+    /// How the progress line describes the run of a mutant alone: on which worker while several run side by side, in a
+    /// process that the tool started (`--launch-directly` without sessions, when the last run was one), or alone.
+    static func aloneHow(workers: Int, parallelPhase: Bool, worker: Int, directOnly: Bool, lastRun: MutantObservation?, note: String?) -> String {
+        (workers > 1 && parallelPhase ? "worker \(worker + 1)" : directOnly && lastRun?.directLaunch == true ? "started by the tool" : "alone")
+            + (note.map { ": \($0)" } ?? "")
     }
 
     /// Whether the result of a mutant run alone says it came from a process started by the tool: only with
@@ -1338,14 +1371,8 @@ final class MutantExecutor: @unchecked Sendable {
 
     /// Call with the lock held. What the mutants without a result still cost, by the kind of run each of them needs.
     private func remainingEstimate() -> RemainingTime.Estimate {
-        let left = max(total - executedCount, 0)
-        // Mutants whose run against the whole selection is still to come (queued, or handed on to xcodebuild)
-        let waiting = schedule.waiting
-        let recheck = min(waiting.recheck, left)
-        let confirm = min(waiting.confirm, left - recheck)
-        let alone = min(waiting.alone, left - recheck - confirm)
-        // Everything else is in, or waits for, a shared process (without the option: nothing)
-        let shared = inputs.shared == nil || directOnly ? 0 : left - recheck - confirm - alone
+        let counts = Self.waitingCounts(total: total, executed: executedCount, waiting: schedule.waiting,
+                                        sharedGiven: inputs.shared != nil, directOnly: directOnly)
         var remaining = remaining
         // A shared process that is still running: its time so far (the start of the process and the runs without
         // mutants included) for the mutants that have had a result since it started. Without this, the estimate
@@ -1363,9 +1390,26 @@ final class MutantExecutor: @unchecked Sendable {
         if directUsable, let whole = gates.values.map(\.seconds).max() {
             remaining.recheckPrior = (remaining.confirm.average ?? remaining.confirmPrior) + whole
         }
-        return remaining.estimate(waitingShared: shared, waitingConfirm: confirm, waitingAlone: inputs.shared == nil || directOnly ? left - recheck : alone,
-                                  waitingRecheck: recheck, workers: max(liveWorkers.count - schedule.dropped.count, 1))
+        return remaining.estimate(waitingShared: counts.shared, waitingConfirm: counts.confirm, waitingAlone: counts.alone,
+                                  waitingRecheck: counts.recheck, workers: Self.estimateWorkers(live: liveWorkers.count, dropped: schedule.dropped.count))
     }
+
+    /// The mutants without a result (of `total`, `executed` have one) by the run that each still needs, for the
+    /// estimate of the time left. Those queued for a run against the whole selection, a run in a new process and a run
+    /// alone count first, each at most what is left; while shared processes are in use (given, and not given up for
+    /// processes started by the tool: `directOnly`) the rest is in, or waits for, one, and otherwise the rest runs alone.
+    static func waitingCounts(total: Int, executed: Int, waiting: (recheck: Int, confirm: Int, alone: Int), sharedGiven: Bool,
+                              directOnly: Bool) -> (shared: Int, confirm: Int, alone: Int, recheck: Int) {
+        let left = max(total - executed, 0)
+        let recheck = min(waiting.recheck, left)
+        let confirm = min(waiting.confirm, left - recheck)
+        let alone = min(waiting.alone, left - recheck - confirm)
+        guard sharedGiven, !directOnly else { return (0, confirm, left - recheck, recheck) }
+        return (left - recheck - confirm - alone, confirm, alone, recheck)
+    }
+
+    /// The workers that the estimate divides the time left by: those still working, and at least one.
+    static func estimateWorkers(live: Int, dropped: Int) -> Int { max(live - dropped, 1) }
 
     /// Runs `active` (the mutants that compiled). Mutants not in `reached` become NotReached.
     func run(active: [Mutant], reached: Set<Int>) throws {
@@ -1494,21 +1538,53 @@ final class MutantExecutor: @unchecked Sendable {
 
     /// Runs what `takeNext` gave. `provisional`: workers run side by side, so a detection may be decided later.
     private func perform(_ assignment: Schedule.Assignment, worker: Worker, provisional: Bool) throws {
-        switch assignment {
+        switch Self.route(assignment) {
         case let .shared(chunk):
             try runShared(chunk, worker: worker)
-        case let .paused(mutant, _):
-            try runAlone(mutant, note: "shared processes are paused", worker: worker, provisional: provisional, paused: true)
         case let .confirm(mutant):
             try runConfirm(mutant, worker: worker)
-        case let .alone(mutant, note):
-            try runAlone(mutant, note: note, worker: worker, provisional: provisional, paused: false)
-        case let .recheck(mutant, direct):
-            if direct {
-                try runConfirm(mutant, worker: worker)
-            } else {
-                try runAlone(mutant, note: Self.recheckNote, worker: worker, provisional: provisional, paused: false)
+        case let .alone(mutant, note, paused):
+            try runAlone(mutant, note: note, worker: worker, provisional: provisional, paused: paused)
+        }
+    }
+
+    /// How `perform` runs an assignment of `Schedule.next`.
+    enum Route: Equatable {
+        case shared([Int])
+        /// In a new process that the tool starts.
+        case confirm(Int)
+        /// `paused`: shared processes are paused, and the run shows whether sharing would pay again.
+        case alone(Int, note: String?, paused: Bool)
+    }
+
+    enum RoutedRun {
+        case shared([Mutant])
+        case confirm(Mutant)
+        case alone(Mutant, note: String?, paused: Bool)
+
+        var route: Route {
+            switch self {
+            case let .shared(chunk): return .shared(chunk.map(\.id))
+            case let .confirm(mutant): return .confirm(mutant.id)
+            case let .alone(mutant, note, paused): return .alone(mutant.id, note: note, paused: paused)
             }
+        }
+    }
+
+    /// The run that an assignment gets: a recheck goes to a new process when one can be started, and otherwise runs
+    /// alone under `xcodebuild`; a mutant that waits for a shared process while sharing is paused runs alone.
+    static func route(_ assignment: Schedule.Assignment) -> RoutedRun {
+        switch assignment {
+        case let .shared(chunk):
+            return .shared(chunk)
+        case let .paused(mutant, _):
+            return .alone(mutant, note: "shared processes are paused", paused: true)
+        case let .confirm(mutant):
+            return .confirm(mutant)
+        case let .alone(mutant, note):
+            return .alone(mutant, note: note, paused: false)
+        case let .recheck(mutant, direct):
+            return direct ? .confirm(mutant) : .alone(mutant, note: recheckNote, paused: false)
         }
     }
 
@@ -2445,8 +2521,8 @@ final class MutantExecutor: @unchecked Sendable {
                     return (sharedProcesses, gate != .full ? nil : (units.count == 1 ? setup.expectedTests : unitTests[unit]))
                 }
                 let directory = inputs.session.sessionsDirectory.appendingPathComponent("\(index)")
-                locked { liveSessionDirectories[worker.index] = (directory, Date()) }
-                let entries = todo.compactMap { entry($0, unit: unit) }
+                let entries = SharedProcess.groupedByTests(todo.compactMap { entry($0, unit: unit) })
+                locked { liveSessionDirectories[worker.index] = (directory, Date(), entries.count) }
                 let narrowedGate = gate == .full ? self.narrowedGate(todo, unit: unit) : nil
                 if let narrowedGate {
                     locked {
@@ -3030,8 +3106,8 @@ final class MutantExecutor: @unchecked Sendable {
                              sharedProcess: Self.aloneSharedProcess(sharedProcesses: inputs.shared != nil, directOnly: directOnly),
                              directLaunch: Self.aloneDirectLaunch(directOnly: directOnly, lastRun: observed.last), stoppedAtFirstFailure: stopped ? true : nil,
                              via: .alone(stoppedWholeSelection: stoppedWholeSelection),
-                             how: (workers.count > 1 && parallelPhase ? "worker \(worker.index + 1)" : directOnly && observed.last?.directLaunch == true ? "started by the tool" : "alone")
-                                + (note.map { ": \($0)" } ?? ""),
+                             how: Self.aloneHow(workers: workers.count, parallelPhase: parallelPhase, worker: worker.index, directOnly: directOnly,
+                                                lastRun: observed.last, note: note),
                              plain: (inputs.shared == nil || (directOnly && observed.last?.directLaunch != true)) && workers.count == 1)
             // Canary: the first mutant run alone must produce a record of being evaluated as active.
             // A timeout or an infrastructure error may have stopped before the tests started, so the next one is used then.

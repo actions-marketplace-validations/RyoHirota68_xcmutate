@@ -137,6 +137,9 @@ struct ControlRunTests {
         /// runs one while the workers run side by side however the threads are scheduled (on a busy machine its thread
         /// may start after the other workers have taken every mutant).
         var othersWaitForAFirstRunOn: Int?
+        /// The runs of mutants on this worker wait this long first (after `othersWaitForAFirstRunOn`), so that the other
+        /// workers are done with their runs and have found nothing more to take while it still holds its mutant.
+        var slowRunsOn: (worker: Int, seconds: Double)?
         private let firstRun = NSCondition()
         private var ranOn: Set<Int> = []
         /// The tests do not pass without mutants on this worker at the start: it is not used.
@@ -211,6 +214,7 @@ struct ControlRunTests {
                 }
                 firstRun.unlock()
             }
+            if let slow = slowRunsOn, slow.worker == worker { Thread.sleep(forTimeInterval: slow.seconds) }
             lock.lock()
             defer { lock.unlock() }
             // The run is narrowed to the mutant's suite; a mutant without one runs all four tests
@@ -353,7 +357,7 @@ struct ControlRunTests {
     private func run(_ project: Project, mutants count: Int, confirmation: KillConfirmation = .auto, resuming earlier: URL? = nil,
                      runner: TestRunner = .xcodebuild, destination: String = "platform=macOS", restore: (any DestinationRestoring)? = nil,
                      leftovers: WorkCopyLeftovers? = nil, progress: MutantExecutor.ProgressSink? = nil, trustSharedSurvivors: Bool = false,
-                     workers: Int = 1, in directory: URL) throws -> MutantExecutor {
+                     workers: Int = 1, recorder: ProgressRecorder = .process, in directory: URL) throws -> MutantExecutor {
         var xcode = XcodeOptions(container: [], scheme: "S", destination: destination, testPlan: nil, extraBuildArguments: [],
                                  extraTestArguments: [], onlyTesting: [], skipTesting: [], buildSettings: [])
         xcode.runner = runner
@@ -370,7 +374,7 @@ struct ControlRunTests {
         project.journal = journal.url
         let invocation = Xcode(options: xcode, derivedData: directory)
         let executor = MutantExecutor(
-            inputs: .init(session: RunSession(config: config, stop: project.stop), config: config, journal: journal, xctestrun: directory.appendingPathComponent("none.xctestrun"),
+            inputs: .init(session: RunSession(config: config, stop: project.stop, progress: recorder), config: config, journal: journal, xctestrun: directory.appendingPathComponent("none.xctestrun"),
                           xcode: invocation, evidence: BaselineEvidence(testCount: 4, passedTests: 4, skippedTests: 0), selector: project.selector, timeout: 60,
                           baselineTimeout: 60, shared: nil, switchCount: count, confirmation: confirmation, restore: restore, sharedDestination: false,
                           recheckSurvivors: project.recheck, runner: project, leftovers: leftovers, cleanupProgress: progress),
@@ -978,6 +982,46 @@ struct ControlRunTests {
         }
     }
 
+    /// The runs that recheck survivors against the whole selection are timed as rechecks, and the runs against the
+    /// mutants' own tests as runs alone: the time left that goes with each result of a recheck rests on the rechecks
+    /// measured so far, and only from `RemainingTime.enough` of them on is it more than a rough one.
+    @Test func theTimeLeftForRechecksRestsOnTheRechecksMeasured() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.recheck = true
+            project.suites = [0: "A", 1: "A", 2: "A", 3: "A"]
+            let recorder = ProgressRecorder(heartbeat: .manual)
+            let url = directory.appendingPathComponent("progress.jsonl")
+            try recorder.open(url, append: false)
+            let executor = try run(project, mutants: 4, recorder: recorder, in: directory)
+            recorder.finish(exitCode: 0)
+            #expect(project.log == ["m0", "m1", "m2", "m3", "m0:all", "m1:all", "m2:all", "m3:all"])
+            #expect((0..<4).allSatisfy { executor.results[$0]?.status == .survived })
+            let reliable = try ProgressRecorderTests.events(url).filter { $0["event"] as? String == "mutant" }.map { $0["remainingReliable"] as? Bool }
+            // After one and two rechecks the others still waiting are timed roughly; after three, and with none left, not
+            #expect(reliable == [false, false, true, true])
+        }
+    }
+
+    /// Without shared processes, a mutant that another worker is still running will run alone too: the time left counts
+    /// it as such, so once enough runs alone were measured the time left that goes with each result is a reliable one
+    /// even while worker 2 is in the middle of a run.
+    @Test func theTimeLeftCountsAMutantInAnotherWorkersHandsAsARunAlone() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.slowRunsOn = (worker: 1, seconds: 0.5)
+            let recorder = ProgressRecorder(heartbeat: .manual)
+            let url = directory.appendingPathComponent("progress.jsonl")
+            try recorder.open(url, append: false)
+            let executor = try run(project, mutants: 8, workers: 2, recorder: recorder, in: directory)
+            recorder.finish(exitCode: 0)
+            #expect((0..<8).allSatisfy { executor.results[$0]?.status == .survived }, "\(project.log)")
+            let reliable = try ProgressRecorderTests.events(url).filter { $0["event"] as? String == "mutant" }.map { $0["remainingReliable"] as? Bool }
+            #expect(reliable.count == 8)
+            #expect(reliable.dropFirst(RemainingTime.enough).allSatisfy { $0 == true }, "\(reliable) \(project.log)")
+        }
+    }
+
     /// A detection by every test that stopped at its first failing test is counted in `wholeSelectionStopped` when its
     /// result is settled; a recheck or a confirmation against every test that stops there keeps the flag on its result
     /// but is not counted, and neither is a survivor (#472).
@@ -1097,6 +1141,28 @@ struct ControlRunTests {
                 #expect(two.warnings.filter { $0.kind == "workerDropped" }.count <= 1)
                 #expect(two.liveWorkers.contains(0))
             }
+        }
+    }
+
+    /// A worker with nothing to take waits while another still holds a mutant: when that worker is dropped and hands
+    /// its mutant on, the waiting worker runs it. (A worker that returned instead would leave it without a verdict.)
+    @Test func anIdleWorkerWaitsForWhatAnotherMayHandOn() throws {
+        try withTemporaryDirectory { directory in
+            let project = Project()
+            project.suites = [0: "A", 1: "A"]
+            // Each mutant's first run stops before its tests (it runs again after a run without mutants); later runs
+            // pass. Worker 0 needs no run without mutants first, so it takes a mutant at once and holds it until worker
+            // 1 runs the other; it is then done, and idle for a second while worker 1's run goes on. Worker 1's run
+            // without mutants after it fails: worker 1 is dropped and hands its mutant on.
+            project.behaviours = [0: .startsSlowlyOnce, 1: .startsSlowlyOnce]
+            project.othersWaitForAFirstRunOn = 1
+            project.slowRunsOn = (worker: 1, seconds: 1)
+            project.workerThatStopsWorking = 1
+            let executor = try run(project, mutants: 2, workers: 2, in: directory)
+            #expect(outcome(executor, mutants: 2) == ["Survived", "Survived"], "\(project.log)")
+            // The mutant that worker 1 held was run again on worker 0
+            #expect(project.runsByWorker.last?.worker == 0, "\(project.runsByWorker)")
+            #expect(executor.warnings.contains { $0.kind == "workerDropped" }, "\(executor.warnings.map(\.kind)) \(project.runsByWorker) \(project.log)")
         }
     }
 
